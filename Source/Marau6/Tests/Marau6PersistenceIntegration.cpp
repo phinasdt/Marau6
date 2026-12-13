@@ -53,11 +53,19 @@ struct FCycle
         {
         case 1:
             if(!Item(CA,100) || !State(CB))return;
-            P->MoveBase(CA,100,8);Advance(TEXT("prepare safe"));break;
+            P->SelectKit(CA,false);P->SelectKit(CB,false);P->MoveBase(CA,100,8);Advance(TEXT("prepare safe"));break;
         case 2:
             if(!Item(CA,8))return;
             FGuid::Parse(Item(CA,8)->GetStringField(TEXT("id")),Safe);
-            P->EnterRaid(CA);Advance(TEXT("enter A"));break;
+            P->EnterRaid(CA);
+            if(!P->IsEntryPending()){Error(TEXT("expected pending equipment reservation"));return;}
+            P->SelectKit(CA,true);
+            if(CA->IsBasicKit()){Error(TEXT("pending player changed the reserved kit"));return;}
+            P->SelectKit(CB,true);
+            if(!CB->IsBasicKit()){Error(TEXT("other player cannot choose kit during reservation"));return;}
+            P->SelectKit(CB,false);
+            P->EnterRaid(CA);
+            Advance(TEXT("entry is single; kit is locked only for reserving player"));break;
         case 3:
             if(!CA->IsInRaid())return;
             P->EnterRaid(CB);Advance(TEXT("enter B"));break;
@@ -76,6 +84,9 @@ struct FCycle
                 PB->SetActorLocation(Found->GetActorLocation()+FVector(-100,0,96));
                 CB->SetControlRotation((Found->GetActorLocation()-PB->GetPawnViewLocation()).Rotation());
                 if(!L->Pickup(PB->GetInventory(),Found,Rifle)){Error(TEXT("pickup failed"));return;}
+                int32 Copies=0;
+                for(const auto& Item:PB->GetInventory()->GetSnapshot().Items)if(Item.Id==Rifle)++Copies;
+                if(Copies!=1 || L->Pickup(PB->GetInventory(),Found,Rifle)){Error(TEXT("repeated pickup duplicated rifle"));return;}
                 PA->TakeDamage(100,FDamageEvent(),CB,PB);
                 if(PA->IsAlive()){Error(TEXT("death failed"));return;}
                 Advance(TEXT("transfer rifle and eliminate A"));

@@ -19,6 +19,7 @@ public:
     virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;
 private:
     friend class UMarau6ItemLedger;
+    friend class FMarau6HeadlessLootTest;
     void SetItem(const FMarau6Item& Value);
     UPROPERTY(EditAnywhere,Category="Loot") EMarau6ItemKind SeedKind=EMarau6ItemKind::Supply;
     UPROPERTY(ReplicatedUsing=OnRep_Item) FMarau6Item Item;

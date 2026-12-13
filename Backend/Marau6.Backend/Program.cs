@@ -24,6 +24,12 @@ IResult Json(string text) => Results.Content(text, "application/json");
 app.MapGet("/health", () => new { status = "ok" });
 app.MapGet("/state/{profile:int}", async (int profile, Store store) => Json(await store.Execute(new { profile }, null, s => Profiles.Get(s,profile))));
 app.MapGet("/raids/{id:guid}", async (Guid id, Store store) => Json(await store.Execute(new { id }, null, s => RaidService.ReadRaid(s,id))));
+app.MapPost("/craft/medkit", async (CraftCommand c, Store store) => Json(await store.Execute(
+    new { action = "craft-medkit", data = c }, c.OperationId, s => Inventory.CraftMedkit(s,c))));
+app.MapPost("/craft/unlock-ammo", async (CraftCommand c, Store store) => Json(await store.Execute(
+    new { action = "unlock-ammo", data = c }, c.OperationId, s => Inventory.UnlockAmmoRecipe(s,c))));
+app.MapPost("/craft/ammo", async (CraftCommand c, Store store) => Json(await store.Execute(
+    new { action = "craft-ammo", data = c }, c.OperationId, s => Inventory.CraftAmmo(s,c))));
 app.MapPost("/move", async (MoveCommand c, Store store) => Json(await store.Execute(new { action = "move", data = c },c.OperationId,s => Inventory.Move(s,c))));
 app.MapPost("/raids/open", async (RaidCommand c, Store store) => Json(await store.Execute(new { action = "open", data = c },c.OperationId,s => RaidService.Open(s,c))));
 app.MapPost("/raids/enter", async (EnterCommand c, Store store) => Json(await store.Execute(new { action = "enter", data = c },c.OperationId,s => RaidService.Enter(s,c))));

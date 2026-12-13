@@ -2,7 +2,11 @@
 #include "CoreMinimal.h"
 #include "Marau6InventoryTypes.generated.h"
 UENUM()
-enum class EMarau6ItemKind : uint8 { Rifle, Supply, Scrap, Ammo };
+enum class EMarau6ItemKind : uint8 { Rifle, Supply, Scrap, Ammo, NavigationModule };
+
+UENUM()
+enum class EMarau6WorkshopAction : uint8 { Medkit, UnlockAmmo, Ammo };
+
 USTRUCT()
 struct FMarau6Item
 {
@@ -16,7 +20,19 @@ struct FMarau6Item
     UPROPERTY() int32 Durability = 10000;
     bool IsRifle() const { return Kind == EMarau6ItemKind::Rifle; }
     bool IsAmmo() const { return Kind == EMarau6ItemKind::Ammo; }
-    FString Name() const { return IsRifle() ? TEXT("Rifle") : Kind == EMarau6ItemKind::Supply ? TEXT("Suprimentos") : IsAmmo() ? TEXT("Municao") : TEXT("Pecas"); }
+    bool IsObjective() const { return Kind == EMarau6ItemKind::NavigationModule; }
+    FString Name() const
+    {
+        switch (Kind)
+        {
+        case EMarau6ItemKind::Rifle: return TEXT("Rifle");
+        case EMarau6ItemKind::Supply: return TEXT("Suprimentos");
+        case EMarau6ItemKind::Scrap: return TEXT("Peças");
+        case EMarau6ItemKind::Ammo: return TEXT("Munição");
+        case EMarau6ItemKind::NavigationModule: return TEXT("Módulo de navegação");
+        default: return TEXT("Item");
+        }
+    }
 };
 USTRUCT()
 struct FMarau6InventorySnapshot
@@ -33,8 +49,13 @@ namespace Marau6Slots
     inline bool IsSafe(int32 Slot) { return Slot>=SafeStart && Slot<Weapon; }
     inline bool Accepts(int32 Slot, const FMarau6Item& Item)
     {
-        return Slot>=0 && Slot<Total && (Slot==Weapon ? Item.IsRifle() : !IsSafe(Slot) || !Item.IsRifle());
+        return Slot>=0 && Slot<Total && (Slot==Weapon ? Item.IsRifle() : !IsSafe(Slot) || (!Item.IsRifle() && !Item.IsObjective()));
     }
+}
+
+namespace Marau6Craft
+{
+    constexpr int32 MedkitParts = 2, AmmoParts = 2;
 }
 
 namespace Marau6Ammo

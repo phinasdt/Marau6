@@ -7,7 +7,7 @@ services:
       POSTGRES_DB: marau6
       POSTGRES_PASSWORD: ${MARAU6_DB_PASSWORD:?Execute scripts/Start-Marau6.ps1}
     ports:
-      - "127.0.0.1:55436:5432"
+      - "127.0.0.1:${MARAU6_DB_PORT:-55436}:5432"
     volumes:
       - marau6_data:/var/lib/postgresql
     healthcheck:

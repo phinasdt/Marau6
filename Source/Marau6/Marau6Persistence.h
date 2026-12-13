@@ -2,8 +2,10 @@
 #include "CoreMinimal.h"
 #include "Subsystems/WorldSubsystem.h"
 #include "Dom/JsonObject.h"
+#include "Marau6InventoryTypes.h"
 #include "Marau6Persistence.generated.h"
 class AMarau6PlayerController;
+class AMarau6CargoCache;
 class UMarau6ItemLedger;
 
 /** Local server journal and serialized HTTP bridge. Never instantiated as client storage. */
@@ -16,6 +18,7 @@ public:
     static FString Encode(const TSharedPtr<FJsonObject>& Object);
     static bool AtomicWrite(const FString& Path,const FString& Content);
     const FString& GetRoundId() const { return RaidId; }
+    int32 GetTerminalLayout() const { return TerminalLayout; }
     bool IsEntryPending() const { return bEntering; }
     void DeferDeath(FGuid Owner,FVector Location) { DeferredDeaths.Add(Owner,Location); }
     bool IsSettled() const { return Commands.IsEmpty() && !bSending; }
@@ -24,6 +27,7 @@ public:
     void SelectProfile(AMarau6PlayerController* PC,int32 Number);
     void SelectKit(AMarau6PlayerController* PC,bool bBasic);
     void MoveBase(AMarau6PlayerController* PC,int32 Source,int32 Destination,TFunction<void(bool,const FString&)> Done={});
+    void UseWorkshop(AMarau6PlayerController* PC, EMarau6WorkshopAction Action, int32 Revision);
     void EnterRaid(AMarau6PlayerController* PC);
     void NextRound(AMarau6PlayerController* PC);
     void Disconnect(AMarau6PlayerController* PC);
@@ -33,6 +37,7 @@ public:
     virtual TStatId GetStatId() const override { RETURN_QUICK_DECLARE_CYCLE_STAT(UMarau6Persistence,STATGROUP_Tickables); }
     const FString& GetStatus() const { return Status; }
 private:
+    friend class FMarau6SoloRoundTest;
     friend class FMarau6BotDurabilityTest;
     friend class FMarau6HealingDurabilityTest;
     friend class FMarau6WearJournalTest;
@@ -46,6 +51,9 @@ private:
     bool SaveJournal();
     void Pump();
     void OpenRound();
+    void PrepareRound(const FString& Response);
+    bool SpawnSeed(EMarau6ItemKind Kind, FVector Position);
+    UPROPERTY() TObjectPtr<AMarau6CargoCache> CargoCache;
     void Refresh(AMarau6PlayerController* PC,const FString& PreserveMessage=FString());
     void FlushDeferredDeaths();
     void AckSnapshot(const TArray<int32>& Ended);
@@ -60,6 +68,8 @@ private:
     TMap<int32,TWeakObjectPtr<AMarau6PlayerController>> Claims;
     TSet<int32> Entered,Submitted,Completed;
     TMap<FGuid,FVector> DeferredDeaths;
-    TArray<TSharedPtr<FJsonValue>> SeedTransforms;
+    struct FSeed { EMarau6ItemKind Kind; FVector Position; };
+    TArray<FSeed> Seeds;
+    int32 TerminalLayout = INDEX_NONE;
     virtual bool DoesSupportWorldType(EWorldType::Type Type) const override { return Type==EWorldType::Game || Type==EWorldType::PIE; }
 };

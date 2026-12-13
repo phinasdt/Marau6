@@ -23,7 +23,12 @@ public sealed class Profile
     public int Number { get; set; }
     public int Revision { get; set; }
     public List<Item> Items { get; set; } = [];
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public RaidSummary? LastRaid { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool AmmoRecipeUnlocked { get; set; }
 }
+public record RaidSummary(Guid RaidId, string Outcome, int[] Stash, int[] Equipment, int[] Lost);
 public sealed class Participation
 {
     public int Profile { get; set; }
@@ -35,6 +40,8 @@ public sealed class Raid
     public Guid Id { get; set; }
     public long Sequence { get; set; }
     public bool Closed { get; set; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? TerminalLayout { get; set; }
     public List<Item> Items { get; set; } = [];
     public List<Participation> Participants { get; set; } = [];
 }
@@ -44,8 +51,10 @@ public sealed class State
     public HashSet<Guid> ConsumedItems { get; set; } = [];
     public List<Raid> Raids { get; set; } = [];
 }
+public record CraftCommand(Guid OperationId, int Profile, int Revision);
 public record MoveCommand(Guid OperationId, int Profile, int Revision, Guid Item, int Destination);
-public record RaidCommand(Guid OperationId, Guid RaidId);
+public record RaidCommand(Guid OperationId, Guid RaidId,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool Terminal = false);
 // Kit absent on legacy bodies: omitted when null so their receipt hashes are unchanged.
 public record EnterCommand(Guid OperationId, Guid RaidId, int Profile, int Revision, [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Kit = null);
 public record Result(int Profile, string Outcome);

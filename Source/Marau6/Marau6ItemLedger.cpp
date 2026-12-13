@@ -347,6 +347,28 @@ bool UMarau6ItemLedger::GrantWorld(FGuid Id,EMarau6ItemKind Kind,FVector Locatio
     SpawnWorld(Id,Location);return true;
 }
 
+bool UMarau6ItemLedger::GrantObjective(UMarau6InventoryComponent* Component, FGuid RoundId)
+{
+    if (!RoundId.IsValid() || Records.Contains(RoundId) || !Usable(Component)) return false;
+    const FGuid Owner = Component->GetSessionInventoryId();
+    const int32 Slot = Empty(Owner, 0, Marau6Slots::BackpackCount);
+    if (Slot == INDEX_NONE) return false;
+
+    FMarau6ItemRecord Record;
+    Record.Item.Id = RoundId;
+    Record.Item.Kind = EMarau6ItemKind::NavigationModule;
+    Record.Item.Slot = Slot;
+    Record.OwnerId = Owner;
+    Records.Add(RoundId, Record);
+    if (!Persist())
+    {
+        Records.Remove(RoundId);
+        return false;
+    }
+    Sync(Owner);
+    return true;
+}
+
 bool UMarau6ItemLedger::ConsumeForHealing(UMarau6InventoryComponent* C,FGuid Id)
 {
     if(!Usable(C))return false;

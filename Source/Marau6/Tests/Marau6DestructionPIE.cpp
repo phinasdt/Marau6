@@ -9,7 +9,6 @@
 #include "Marau6Character.h"
 #include "Marau6PlayerController.h"
 #include "Marau6Persistence.h"
-#include "Marau6Bot.h"
 #include "Engine/World.h"
 #include "Engine/Engine.h"
 #include "Engine/LocalPlayer.h"
@@ -19,9 +18,6 @@
 #include "UnrealClient.h"
 #include "NavigationSystem.h"
 #include "NavigationPath.h"
-#include "NavMesh/RecastNavMesh.h"
-#include "AIController.h"
-#include "Components/PrimitiveComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "ImageUtils.h"
 #include "Misc/FileHelper.h"
@@ -29,144 +25,270 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #include "Editor.h"
+
 namespace
 {
-struct FSectionPIEData
+AMarau6DestructibleSection* FirstMarau6TestWall(UWorld* World)
 {
-    FAutomationTestBase* Test;TStrongObjectPtr<ULevelEditorPlaySettings> Settings;
-    explicit FSectionPIEData(FAutomationTestBase* T):Test(T),Settings(DuplicateObject(GetMutableDefault<ULevelEditorPlaySettings>(),GetTransientPackage())){}
-};
-AMarau6DestructibleSection* Panel(UWorld* W,int32 Group,int32 Index)
-{for(TActorIterator<AMarau6DestructibleSection> It(W);It;++It)if(It->GetBarrierIndex()==Group && It->GetSectionIndex()==Index)return *It;return nullptr;}
-class FSectionPIEFlow : public IAutomationLatentCommand
+    for(TActorIterator<AMarau6DestructibleSection> It(World);It;++It)
+    {
+        if(It->GetBarrierIndex()==0)return *It;
+    }
+    return nullptr;
+}
+
+bool Marau6PIEWallBlocks(UWorld* World, const FVector& Point)
 {
-    TSharedPtr<FSectionPIEData> D;int32 Phase=0,Sent=0;double Started=FPlatformTime::Seconds(),At=Started,NextShot=0;FString Round;
-    FVector Left,Right,NavLeft,NavRight,PreviousPlayer,PreviousBot;float DetourLength=0;bool Render=false,PlayerCrossed=false,BotCrossed=false;TWeakObjectPtr<AMarau6Bot> TestBot;
-    bool CrossesOpening(const FVector& Before,const FVector& After,const FVector& Center)
+    auto* Wall=FirstMarau6TestWall(World);
+    FHitResult Hit;
+    return Wall && World->LineTraceSingleByChannel(Hit,Point-FVector(85,0,0),Point+FVector(85,0,0),ECC_Visibility) && Hit.GetActor()==Wall;
+}
+
+class FMarau6WallPIEFlow : public IAutomationLatentCommand
+{
+    FAutomationTestBase* Test;
+    TStrongObjectPtr<ULevelEditorPlaySettings> Settings;
+    int32 Phase=0;
+    int32 Shots=0;
+    double Started=FPlatformTime::Seconds();
+    double NextAction=0;
+    double NextServerShot=0;
+    double LastShotSentAt=0;
+    FVector AimPoint;
+    FNavLocation NavLeft,NavRight;
+    FString OriginalRound;
+    bool bRender=FParse::Param(FCommandLine::Get(),TEXT("Marau6DestructionRender"));
+
+    void AdvanceAt(double Now, double Delay=0)
     {
-        const float Delta=After.X-Before.X;if(FMath::Abs(Delta)<KINDA_SMALL_NUMBER)return false;
-        const float Alpha=(Center.X-Before.X)/Delta;
-        return Alpha>=0 && Alpha<=1 && FMath::Abs(FMath::Lerp(Before.Y,After.Y,Alpha)-Center.Y)<40;
+        UE_LOG(LogTemp,Display,TEXT("MARAU6_DESTRUCTION phase=%d passed"),Phase);
+        ++Phase;
+        NextAction=Now+Delay;
     }
-    void Next(){UE_LOG(LogTemp,Display,TEXT("MARAU6_DESTRUCTION phase=%d passed"),Phase);++Phase;At=FPlatformTime::Seconds();}
-    void Capture(AMarau6PlayerController* PC,const TCHAR* Name)
+
+    void Capture(AMarau6PlayerController* PC,const TCHAR* File)
     {
-        if(!Render || !PC || !PC->GetLocalPlayer())return;auto* V=PC->GetLocalPlayer()->ViewportClient->Viewport;if(!V)return;
-        TArray<FColor> Pixels;if(V->ReadPixels(Pixels)){TArray<uint8> PNG;const auto Size=V->GetSizeXY();FImageUtils::CompressImageArray(Size.X,Size.Y,Pixels,PNG);FFileHelper::SaveArrayToFile(PNG,*(FPaths::ProjectDir()/TEXT("LocalSettings")/Name));}
+        if(!bRender || !PC->GetLocalPlayer())return;
+        auto* Viewport=PC->GetLocalPlayer()->ViewportClient->Viewport;
+        if(!Viewport)return;
+        TArray<FColor> Pixels;
+        TArray<uint8> PNG;
+        if(Viewport->ReadPixels(Pixels))
+        {
+            const FIntPoint Size=Viewport->GetSizeXY();
+            FImageUtils::CompressImageArray(Size.X,Size.Y,Pixels,PNG);
+            FFileHelper::SaveArrayToFile(PNG,*(FPaths::ProjectDir()/TEXT("LocalSettings")/File));
+        }
     }
+
+    bool HasDetour(UWorld* World) const
+    {
+        const auto* Path=UNavigationSystemV1::FindPathToLocationSynchronously(World,NavLeft.Location,NavRight.Location);
+        return Path && Path->IsValid() && !Path->IsPartial() &&
+            Path->GetPathLength()>FVector::Dist2D(NavLeft.Location,NavRight.Location)+40;
+    }
+
 public:
-    explicit FSectionPIEFlow(TSharedPtr<FSectionPIEData> In):D(In){Render=FParse::Param(FCommandLine::Get(),TEXT("Marau6DestructionRender"));}
+    FMarau6WallPIEFlow(FAutomationTestBase* In,ULevelEditorPlaySettings* InSettings):Test(In),Settings(InSettings){}
+
     bool Update() override
     {
-        const double Now=FPlatformTime::Seconds();if(Now-Started>150){D->Test->AddError(FString::Printf(TEXT("Destruction timeout phase%d"),Phase));return true;}
-        UWorld* Server=nullptr;TArray<UWorld*> Clients;for(const auto& C:GEngine->GetWorldContexts())if(auto* W=C.World();W && W->WorldType==EWorldType::PIE){if(W->GetNetMode()==NM_DedicatedServer)Server=W;else if(W->GetNetMode()==NM_Client)Clients.Add(W);}
-        if(!Server || Clients.Num()<2)return false;
-        AMarau6PlayerController* Local[2]={Clients[0]->GetFirstPlayerController<AMarau6PlayerController>(),Clients[1]->GetFirstPlayerController<AMarau6PlayerController>()};
-        AMarau6PlayerController* Remote[2]={nullptr,nullptr};for(TActorIterator<AMarau6PlayerController> It(Server);It;++It)if(It->GetBaseProfile()>=1 && It->GetBaseProfile()<=2)Remote[It->GetBaseProfile()-1]=*It;
-        auto* Bridge=Server->GetSubsystem<UMarau6Persistence>();if(!Local[0] || !Local[1] || !Bridge)return false;
-        if(Phase==0)
+        const double Now=FPlatformTime::Seconds();
+        if(Now-Started>150)
         {
-            if(!Bridge->CanMutate() || Server->GetSubsystem<UMarau6Destruction>()->GetSectionCount()!=9)return false;
-            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);auto* Data=Nav?Nav->GetDefaultNavDataInstance(FNavigationSystem::DontCreate):nullptr;
-            D->Test->TestTrue(TEXT("Server navigation supports dynamic geometry"),Data && Data->GetRuntimeGenerationMode()==ERuntimeGenerationType::Dynamic);
-            Local[0]->ServerSelectProfile(1);Local[1]->ServerSelectProfile(2);Next();return false;
-        }
-        if(Phase==1){if(Local[0]->GetBaseJson().IsEmpty() || Local[1]->GetBaseJson().IsEmpty())return false;Local[0]->ServerEnterRaid();Local[1]->ServerEnterRaid();Next();return false;}
-        if(!Remote[0] || !Remote[1])return false;
-        auto* A=Cast<AMarau6Character>(Remote[0]->GetPawn());auto* B=Cast<AMarau6Character>(Remote[1]->GetPawn());auto* CA=Cast<AMarau6Character>(Local[0]->GetPawn());
-        auto* P=Panel(Server,0,1);if(!A || !B || !CA || !P)return false;
-        if(Phase==2)
-        {
-            if(Now>=NextShot){for(auto* PC:Local)if(!PC->IsInRaid())PC->ServerEnterRaid();NextShot=Now+.5;}
-            if(!A->CanParticipate() || !B->CanParticipate() || !Panel(Clients[0],0,1) || !Panel(Clients[1],0,1) || Now-At<2)return false;
-            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);if(Nav->IsNavigationBuildInProgress())return false;
-            Left=P->GetActorLocation()+FVector(-220,0,-26);Right=P->GetActorLocation()+FVector(220,0,-26);Round=Bridge->GetRoundId();
-            FNavLocation StartNav,EndNav;
-            if(!Nav->ProjectPointToNavigation(Left,StartNav,FVector(50,50,150)) || !Nav->ProjectPointToNavigation(Right,EndNav,FVector(50,50,150))){D->Test->AddError(TEXT("Barrier approaches are not navigable"));return true;}
-            NavLeft=StartNav.Location;NavRight=EndNav.Location;
-            auto* Path=UNavigationSystemV1::FindPathToLocationSynchronously(Server,NavLeft,NavRight);DetourLength=Path && Path->IsValid()?Path->GetPathLength():0;
-            UE_LOG(LogTemp,Display,TEXT("MARAU6_DESTRUCTION navigation left=%s right=%s length=%.1f"),*NavLeft.ToString(),*NavRight.ToString(),DetourLength);
-            D->Test->TestTrue(TEXT("Intact panels force navigation detour"),DetourLength>FVector::Dist2D(Left,Right)+60);
-            A->SetActorLocation(Left);B->SetActorLocation(Right);A->GetCharacterMovement()->StopMovementImmediately();B->GetCharacterMovement()->StopMovementImmediately();
-            Remote[0]->ClientSetLocation(Left,FRotator::ZeroRotator);Remote[1]->ClientSetLocation(Right,FRotator(0,180,0));Next();return false;
-        }
-        if(Phase==3 || Phase==4)
-        {
-            if(Now-At<.7)return false;
-            const int32 Goal=Phase==3?4:8;
-            const auto Aim=(P->GetActorLocation()-A->GetPawnViewLocation()).Rotation();Local[0]->SetControlRotation(Aim);Remote[0]->SetControlRotation(Aim);
-            if(Sent==0 && Now>=NextShot)Capture(Local[0],TEXT("destruction-intact.png"));
-            if(A->GetMagazineAmmo()!=20-Sent || Panel(Clients[0],0,1)->GetHealth()!=P->GetHealth() || Panel(Clients[1],0,1)->GetHealth()!=P->GetHealth())return false;
-            if(Sent<Goal){if(Now<NextShot)return false;CA->ProcessEvent(CA->FindFunction(TEXT("ServerFire")),nullptr);++Sent;NextShot=Now+.4;return false;}
-            if(Phase==3){D->Test->TestEqual(TEXT("Four shots damage one section"),P->GetHealth(),100.f);Capture(Local[0],TEXT("destruction-damaged.png"));}
-            else{D->Test->TestTrue(TEXT("Eight shots break panel on both clients"),P->IsBroken() && Panel(Clients[0],0,1)->IsBroken() && Panel(Clients[1],0,1)->IsBroken());D->Test->TestEqual(TEXT("Neighbor unchanged"),Panel(Server,0,0)->GetHealth(),200.f);D->Test->TestEqual(TEXT("Breaking shot cannot damage behind wall"),B->GetHealth(),100.f);}
-            Next();return false;
-        }
-        if(Phase==5)
-        {
-            if(Now-At<1)return false;Capture(Local[0],TEXT("destruction-broken.png"));
-            D->Test->TestFalse(TEXT("Client collision removed"),Cast<UPrimitiveComponent>(Panel(Clients[1],0,1)->GetRootComponent())->IsCollisionEnabled());GEditor->RequestLateJoin();Next();return false;
-        }
-        if(Phase==6)
-        {
-            if(Clients.Num()<3 || !Panel(Clients.Last(),0,1))return false;
-            int32 LateEffects=0;for(TActorIterator<AMarau6SectionDebris> It(Clients.Last());It;++It)++LateEffects;D->Test->TestEqual(TEXT("Late state does not replay old break effects"),LateEffects,0);
-            auto* Late=Panel(Clients.Last(),0,1);D->Test->TestTrue(TEXT("Late client receives broken state"),Late->IsBroken());D->Test->TestFalse(TEXT("Late client receives open collision"),Cast<UPrimitiveComponent>(Late->GetRootComponent())->IsCollisionEnabled());
-            Remote[0]->ClientSetLocation(Left,FRotator::ZeroRotator);A->SetActorLocation(Left);A->GetCharacterMovement()->StopMovementImmediately();PreviousPlayer=Left;Next();return false;
-        }
-        if(Phase==7)
-        {
-            if(Now-At<.7)return false;CA->AddMovementInput(FVector(1,0,0),1);
-            if(CrossesOpening(PreviousPlayer,A->GetActorLocation(),P->GetActorLocation()))PlayerCrossed=true;PreviousPlayer=A->GetActorLocation();
-            if(A->GetActorLocation().X<P->GetActorLocation().X+120)return false;
-            D->Test->TestTrue(TEXT("Player actually walks through panel opening"),PlayerCrossed);A->GetCharacterMovement()->StopMovementImmediately();
-            A->SetActorLocation(P->GetActorLocation()+FVector(0,-450,-26));Remote[0]->ClientSetLocation(A->GetActorLocation(),FRotator::ZeroRotator);
-            B->SetActorLocation(P->GetActorLocation()+FVector(0,450,-26));Remote[1]->ClientSetLocation(B->GetActorLocation(),FRotator::ZeroRotator);
-            Next();return false;
-        }
-        if(Phase==8)
-        {
-            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);if(Nav->IsNavigationBuildInProgress() || Now-At<.5)return false;
-            auto* Path=UNavigationSystemV1::FindPathToLocationSynchronously(Server,NavLeft,NavRight);
-            if(!Path || !Path->IsValid() || Path->IsPartial()){D->Test->AddError(TEXT("No complete path through opened section"));return true;}
-            D->Test->TestTrue(TEXT("Opening shortens path through barrier"),Path->GetPathLength()<DetourLength-50);
-            auto* Bot=Server->SpawnActor<AMarau6Bot>(Left,FRotator::ZeroRotator);if(!Bot){D->Test->AddError(TEXT("Could not spawn navigation test bot"));return true;}Bot->SetActorTickEnabled(false);TestBot=Bot;PreviousBot=Left;
-            auto* AI=Cast<AAIController>(Bot->GetController());if(!AI){D->Test->AddError(TEXT("Navigation test bot lacks controller"));return true;}AI->MoveToLocation(NavRight,15,false,true,false,false);Next();return false;
-        }
-        if(Phase==9)
-        {
-            auto* Bot=TestBot.Get();if(!Bot)return true;
-            if(CrossesOpening(PreviousBot,Bot->GetActorLocation(),P->GetActorLocation()))BotCrossed=true;PreviousBot=Bot->GetActorLocation();
-            if(FVector::Dist2D(Bot->GetActorLocation(),Right)>45)return false;
-            D->Test->TestTrue(TEXT("Bot actually traverses opened panel"),BotCrossed);if(auto* AI=Bot->GetController())AI->Destroy();Bot->Destroy();
-            Panel(Server,0,0)->TakeDamage(70,FDamageEvent(),nullptr,nullptr);D->Test->TestEqual(TEXT("Generic server damage accepted"),Panel(Server,0,0)->GetHealth(),130.f);
-            for(int32 N=0;N<3;N++)if(auto* S=Panel(Server,0,N))S->TakeDamage(1000,FDamageEvent(),nullptr,nullptr);
-            D->Test->TestTrue(TEXT("All sections can remove whole barrier"),Panel(Server,0,0)->IsBroken() && Panel(Server,0,1)->IsBroken() && Panel(Server,0,2)->IsBroken());
-            B->TakeDamage(100,FDamageEvent(),Remote[0],A);A->SetActorLocation(FVector(1400,0,96));A->GetCharacterMovement()->StopMovementImmediately();Remote[0]->ClientSetLocation(A->GetActorLocation(),FRotator::ZeroRotator);Next();return false;
-        }
-        if(Phase==10){if(Remote[0]->IsInRaid() || Remote[1]->IsInRaid() || !Bridge->IsSettled())return false;Local[0]->ServerNextRound();Next();return false;}
-        if(Phase==11)
-        {
-            if(Round==Bridge->GetRoundId() || !Bridge->CanMutate() || Panel(Clients[0],0,1)->IsBroken())return false;
-            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);
-            D->Test->TestFalse(TEXT("Round readiness waits for nav dirty queue"),Nav->HasDirtyAreasQueued() || Nav->IsNavigationBuildInProgress());
-            auto* RestoredPath=UNavigationSystemV1::FindPathToLocationSynchronously(Server,NavLeft,NavRight);
-            D->Test->TestTrue(TEXT("Ready new round restores navigation detour"),RestoredPath && RestoredPath->IsValid() && RestoredPath->GetPathLength()>FVector::Dist2D(Left,Right)+60);
-            for(TActorIterator<AMarau6DestructibleSection> It(Server);It;++It)D->Test->TestEqual(TEXT("New round restores every panel"),It->GetHealth(),200.f);
-            D->Test->TestTrue(TEXT("New round restores client collision"),Cast<UPrimitiveComponent>(Panel(Clients[0],0,1)->GetRootComponent())->IsCollisionEnabled());
+            Test->AddError(FString::Printf(TEXT("Destruction timed out during phase %d after %d shots"),Phase,Shots));
             return true;
         }
-        return false;
+        if(Now<NextAction)return false;
+
+        UWorld* Server=nullptr;
+        TArray<UWorld*> Clients;
+        for(const auto& Context:GEngine->GetWorldContexts())
+        {
+            if(auto* World=Context.World();World && World->WorldType==EWorldType::PIE)
+            {
+                if(World->GetNetMode()==NM_DedicatedServer)Server=World;
+                else if(World->GetNetMode()==NM_Client)Clients.Add(World);
+            }
+        }
+        if(!Server || Clients.Num()<2)return false;
+
+        auto* Bridge=Server->GetSubsystem<UMarau6Persistence>();
+        auto* Wall=FirstMarau6TestWall(Server);
+        AMarau6PlayerController* Local[2]={
+            Clients[0]->GetFirstPlayerController<AMarau6PlayerController>(),
+            Clients[1]->GetFirstPlayerController<AMarau6PlayerController>()
+        };
+        if(!Bridge || !Wall || !Local[0] || !Local[1])return false;
+        if(Phase==0)
+        {
+            if(!Bridge->CanMutate())return false;
+            Test->TestEqual(TEXT("Arena contains three continuous walls"),Server->GetSubsystem<UMarau6Destruction>()->GetWallCount(),3);
+            Local[0]->ServerSelectProfile(1);
+            Local[1]->ServerSelectProfile(2);
+            AdvanceAt(Now);
+            return false;
+        }
+
+        AMarau6PlayerController* Remote[2]={};
+        for(TActorIterator<AMarau6PlayerController> It(Server);It;++It)
+        {
+            const int32 Profile=It->GetBaseProfile();
+            if(Profile==1 || Profile==2)Remote[Profile-1]=*It;
+        }
+        if(!Remote[0] || !Remote[1])return false;
+        auto* A=Cast<AMarau6Character>(Remote[0]->GetPawn());
+        auto* B=Cast<AMarau6Character>(Remote[1]->GetPawn());
+        auto* ClientA=Cast<AMarau6Character>(Local[0]->GetPawn());
+        if(!A || !B || !ClientA)return false;
+
+        if(Phase==1)
+        {
+            if(Local[0]->GetBaseJson().IsEmpty() || Local[1]->GetBaseJson().IsEmpty())return false;
+            if(!A->CanParticipate() || !B->CanParticipate())
+            {
+                if(!Local[0]->IsInRaid())Local[0]->ServerEnterRaid();
+                if(!Local[1]->IsInRaid())Local[1]->ServerEnterRaid();
+                NextAction=Now+.5;
+                return false;
+            }
+            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);
+            if(!Nav || Nav->HasDirtyAreasQueued() || Nav->IsNavigationBuildInProgress())return false;
+            OriginalRound=Bridge->GetRoundId();
+            const FVector Center=Wall->GetActorLocation()+FVector(0,47,0);
+            const FVector Left=Center+FVector(-220,0,-26),Right=Center+FVector(220,0,-26);
+            if(!Nav->ProjectPointToNavigation(Left,NavLeft,FVector(50,50,150)) ||
+                !Nav->ProjectPointToNavigation(Right,NavRight,FVector(50,50,150)))
+            {
+                Test->AddError(TEXT("Wall approaches are not navigable"));
+                return true;
+            }
+            Test->TestTrue(TEXT("Solid wall forces a navigation detour"),HasDetour(Server));
+            A->SetActorLocation(Left);
+            B->SetActorLocation(Right);
+            A->GetCharacterMovement()->StopMovementImmediately();
+            B->GetCharacterMovement()->StopMovementImmediately();
+            AimPoint=Center+FVector(0,0,-10);
+            const FRotator Aim=(AimPoint-A->GetPawnViewLocation()).Rotation();
+            Remote[0]->ClientSetLocation(Left,Aim);
+            Remote[1]->ClientSetLocation(Right,FRotator(0,180,0));
+            AdvanceAt(Now,1.2);
+            return false;
+        }
+
+        const FVector SolidPoint=AimPoint+FVector(0,-82,0);
+        const auto BlocksOnTwoClients=[&](FVector Point)
+        {
+            return Marau6PIEWallBlocks(Clients[0],Point) && Marau6PIEWallBlocks(Clients[1],Point);
+        };
+        if(Phase==2)
+        {
+            if(A->GetMagazineAmmo()!=20-Shots)
+            {
+                if(Now-LastShotSentAt<5.0)return false;
+                Test->AddError(FString::Printf(TEXT("Shot %d not confirmed: magazine %d, expected %d, server ready %d"),
+                    Shots,A->GetMagazineAmmo(),20-Shots,Bridge->CanMutate()));
+                return true;
+            }
+            if(Server->GetTimeSeconds()<NextServerShot || !Bridge->CanMutate())return false;
+            if(Shots==3)
+            {
+                Test->TestTrue(TEXT("Three shots leave impact blocked on both clients"),BlocksOnTwoClients(AimPoint));
+                Capture(Local[0],TEXT("destruction-local-three-hits.png"));
+            }
+            if(Shots==4)
+            {
+                AdvanceAt(Now,.6);
+                return false;
+            }
+            if(Shots==0)Capture(Local[0],TEXT("destruction-local-intact.png"));
+            const FRotator Aim=(AimPoint-A->GetPawnViewLocation()).Rotation();
+            Local[0]->SetControlRotation(Aim);
+            Remote[0]->SetControlRotation(Aim);
+            ClientA->ProcessEvent(ClientA->FindFunction(TEXT("ServerFire")),nullptr);
+            ++Shots;
+            LastShotSentAt=Now;
+            NextServerShot=Server->GetTimeSeconds()+.25;
+            NextAction=Now+.55;
+            return false;
+        }
+
+        if(Phase==3)
+        {
+            if(!FirstMarau6TestWall(Clients[0]) || !FirstMarau6TestWall(Clients[1]) ||
+                Marau6PIEWallBlocks(Clients[0],AimPoint) || Marau6PIEWallBlocks(Clients[1],AimPoint))return false;
+            Test->TestFalse(TEXT("The impact opens on the server"),Marau6PIEWallBlocks(Server,AimPoint));
+            Test->TestTrue(TEXT("Solid wall beside the hole remains on both clients"),BlocksOnTwoClients(SolidPoint));
+            Test->TestEqual(TEXT("Fourth shot ended at the wall"),B->GetHealth(),100.f);
+            Capture(Local[0],TEXT("destruction-local-opening.png"));
+            ClientA->ProcessEvent(ClientA->FindFunction(TEXT("ServerFire")),nullptr);
+            AdvanceAt(Now,1.0);
+            return false;
+        }
+
+        if(Phase==4)
+        {
+            auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(Server);
+            if(Nav->HasDirtyAreasQueued() || Nav->IsNavigationBuildInProgress())return false;
+            Test->TestEqual(TEXT("Fifth shot hits the player through the hole"),B->GetHealth(),75.f);
+            Test->TestTrue(TEXT("Small hole does not become a path for bots"),HasDetour(Server));
+            GEditor->RequestLateJoin();
+            AdvanceAt(Now);
+            return false;
+        }
+
+        if(Phase==5)
+        {
+            if(Clients.Num()<3 || !FirstMarau6TestWall(Clients.Last()))return false;
+            if(Marau6PIEWallBlocks(Clients.Last(),AimPoint))return false;
+            Test->TestTrue(TEXT("Late client sees the intact area beside the hole"),Marau6PIEWallBlocks(Clients.Last(),SolidPoint));
+            TActorIterator<AMarau6SectionDebris> Debris(Clients.Last());
+            Test->TestFalse(TEXT("Late join receives no old break effect"),bool(Debris));
+            A->TakeDamage(100,FDamageEvent(),nullptr,nullptr);
+            B->TakeDamage(100,FDamageEvent(),nullptr,nullptr);
+            AdvanceAt(Now);
+            return false;
+        }
+
+        if(Phase==6)
+        {
+            if(Remote[0]->IsInRaid() || Remote[1]->IsInRaid() || !Bridge->IsSettled())return false;
+            Local[0]->ServerNextRound();
+            AdvanceAt(Now);
+            return false;
+        }
+
+        if(Bridge->GetRoundId()==OriginalRound || !Bridge->CanMutate() || !BlocksOnTwoClients(AimPoint))return false;
+        Test->TestTrue(TEXT("New round repairs the opening on the server"),Marau6PIEWallBlocks(Server,AimPoint));
+        Test->TestTrue(TEXT("Ready new round restores navigation"),HasDetour(Server));
+        return true;
     }
 };
 }
+
 IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMarau6DestructionPIE,"EditorLifecycle.DestructionOnlineAndTeardown",EAutomationTestFlags::EditorContext|EAutomationTestFlags::EngineFilter)
 bool FMarau6DestructionPIE::RunTest(const FString&)
 {
-    if(!FParse::Param(FCommandLine::Get(),TEXT("Marau6Integration")) || !FParse::Param(FCommandLine::Get(),TEXT("Marau6DestructionTest"))){AddError(TEXT("Requires isolated launcher -PIE -Destruction"));return false;}
-    FAutomationEditorCommonUtils::LoadMap(TEXT("/Game/FirstPerson/Lvl_FirstPerson"));auto D=MakeShared<FSectionPIEData>(this);
-    D->Settings->SetPlayNetMode(PIE_Client);D->Settings->SetPlayNumberOfClients(2);D->Settings->SetRunUnderOneProcess(true);D->Settings->NewWindowWidth=1050;D->Settings->NewWindowHeight=850;
-    FRequestPlaySessionParams P;P.EditorPlaySettings=D->Settings.Get();P.bAllowOnlineSubsystem=false;
-    ADD_LATENT_AUTOMATION_COMMAND(FStartPIEForAutomationCommand(P));ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(4));ADD_LATENT_AUTOMATION_COMMAND(FSectionPIEFlow(D));ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(2));return true;
+    if(!FParse::Param(FCommandLine::Get(),TEXT("Marau6Integration")) || !FParse::Param(FCommandLine::Get(),TEXT("Marau6DestructionTest")))
+    {
+        AddError(TEXT("Requires isolated launcher -PIE -Destruction"));
+        return false;
+    }
+    FAutomationEditorCommonUtils::LoadMap(TEXT("/Game/FirstPerson/Lvl_FirstPerson"));
+    auto* Settings=DuplicateObject(GetMutableDefault<ULevelEditorPlaySettings>(),GetTransientPackage());
+    Settings->SetPlayNetMode(PIE_Client);
+    Settings->SetPlayNumberOfClients(2);
+    Settings->SetRunUnderOneProcess(true);
+    Settings->NewWindowWidth=1050;
+    Settings->NewWindowHeight=850;
+    FRequestPlaySessionParams Params;
+    Params.EditorPlaySettings=Settings;
+    Params.bAllowOnlineSubsystem=false;
+    ADD_LATENT_AUTOMATION_COMMAND(FStartPIEForAutomationCommand(Params));
+    ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(4));
+    ADD_LATENT_AUTOMATION_COMMAND(FMarau6WallPIEFlow(this,Settings));
+    ADD_LATENT_AUTOMATION_COMMAND(FEndPlayMapCommand());
+    ADD_LATENT_AUTOMATION_COMMAND(FWaitLatentCommand(2));
+    return true;
 }
 #endif

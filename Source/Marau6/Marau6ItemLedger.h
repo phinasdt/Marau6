@@ -29,6 +29,7 @@ public:
     bool IsExtracted(FGuid Owner) const { return ExtractedOwners.Contains(Owner); }
     void ResetRound();
     bool GrantWorld(FGuid Id,EMarau6ItemKind Kind,FVector Location);
+    bool GrantObjective(UMarau6InventoryComponent* Component, FGuid RoundId);
     FGuid RegisterInventory(UMarau6InventoryComponent* Component);
     void RegisterSeed(AMarau6LootActor* Actor, EMarau6ItemKind Kind);
     bool Pickup(UMarau6InventoryComponent* Component, AMarau6LootActor* Actor, FGuid Expected);

@@ -1,6 +1,9 @@
 ﻿$ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 $settings = Get-Content (Join-Path $root 'LocalSettings/marau6.json') -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'Marau6Database.ps1')
+$dbPort=Get-Marau6DatabasePort $settings
+$env:MARAU6_DB_PORT=$dbPort
 $env:MARAU6_DB_PASSWORD = $settings.password
 $pidFile = Join-Path $root 'LocalSettings/backend.pid'
 if (Test-Path -LiteralPath $pidFile) {

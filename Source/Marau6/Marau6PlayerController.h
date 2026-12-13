@@ -25,6 +25,7 @@ UCLASS(abstract, config="Game")
 class MARAU6_API AMarau6PlayerController : public APlayerController
 {
 	GENERATED_BODY()
+    friend class FMarau6SoloRoundTest;
     friend class FMarau6InventoryReorderTest;
     friend class FMarau6UIAckTest;
 	
@@ -51,6 +52,13 @@ public:
     bool IsInventoryVisible() const;
     bool IsInventoryReadOnly() const;
     bool InventoryRequestPending() const;
+    int32 GetStashPartCount() const;
+    FString GetLastRaidSummary() const;
+    bool HasAmmoRecipe() const;
+    const TCHAR* WorkshopRequirement(EMarau6WorkshopAction Action) const;
+    bool CanUseWorkshop(EMarau6WorkshopAction Action) const;
+    void UseWorkshop(EMarau6WorkshopAction Action);
+    UFUNCTION(Server, Reliable) void ServerUseWorkshop(EMarau6WorkshopAction Action, int32 Revision);
     bool HasOwnInventoryDrag() const;
     bool HasInventoryWidget() const { return InventoryWidget!=nullptr; }
     bool HasHUDWidget() const { return HUDWidget!=nullptr; }
@@ -101,11 +109,12 @@ private:
     UPROPERTY() TObjectPtr<USoundAttenuation> GasAttenuation;
     bool bHeardRaid=false;
     void UpdateRaidGas();
-    mutable FString CachedInventoryJson;
+    mutable FString CachedInventoryJson, CachedLastRaidSummary;
     mutable TArray<FMarau6Item> CachedBaseItems;
     /** Base view with the basic kit selected: the stash plus the kit preview in the equipment slots. */
     mutable TArray<FMarau6Item> CachedKitItems;
     mutable int32 CachedBaseRevision=0;
+    mutable bool bCachedAmmoRecipe = false;
     FString InventoryContextKey,InventoryMessage,InventoryCompletionMessage,ObservedBaseMessage;
     FGuid LastInventoryContext,PendingInventoryRequest,PendingInventoryContext,ServerInventoryRequest;
     double PendingInventorySince=0;

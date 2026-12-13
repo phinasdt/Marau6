@@ -8,7 +8,10 @@ public static class RaidService
     {
         Require(c.RaidId != Guid.Empty && !s.Raids.Any(x => x.Id == c.RaidId), "Partida já existente");
         Require(!s.Raids.Any(x => !x.Closed), "Recupere a partida anterior antes de abrir outra");
-        var r = new Raid { Id = c.RaidId }; s.Raids.Add(r); return r;
+        int? layout = c.Terminal ? ((s.Raids.FindLast(r => r.TerminalLayout.HasValue)?.TerminalLayout ?? -1) + 1) % 3 : null;
+        var r = new Raid { Id = c.RaidId, TerminalLayout = layout };
+        s.Raids.Add(r);
+        return r;
     }
     public static object Enter(State s, EnterCommand c)
     {
@@ -42,7 +45,7 @@ public static class RaidService
         var finalOwners = r.Participants.Where(x => x.Outcome != "active").Select(x => Profiles.Get(s, x.Profile).Id.ToString()).ToHashSet();
         foreach (var i in c.Items)
         {
-            Require(i.Id != Guid.Empty && i.Kind is >= 0 and <= 3 && i.Magazine is >= 0 and <= 20 && i.Reserve is >= 0 and <= 120, "Dados de item inválidos");
+            Require(i.Id != Guid.Empty && i.Kind is >= 0 and <= Inventory.ObjectiveKind && i.Magazine is >= 0 and <= 20 && i.Reserve is >= 0 and <= 120, "Dados de item inválidos");
             Require(i.Kind == 0 || i.Magazine == 0 && i.Reserve == 0, "Munição em item incompatível");
             Require(i.Kind==0 ? i.EffectiveDurability is >=0 and <=10000 : i.Durability==null, "Durabilidade incompatível");
             Require(i.Custody is "world" or "recovery" or "inventory" or "result" or "consumed", "Custódia inválida");
@@ -57,7 +60,11 @@ public static class RaidService
             if (!known.Contains(i.Id))
             {
                 Require(i.Kind!=0 || i.EffectiveDurability==10000, "Rifle novo deve nascer íntegro");
-                Require(i.Owner == "" && i.Custody is "world" or "recovery", "Novo loot deve nascer no mundo");
+                if (i.Kind == Inventory.ObjectiveKind)
+                    Require(i.Id == r.Id && i.Custody == "inventory" && i.Slot is >= 0 and < 8 &&
+                        activeOwners.Contains(i.Owner), "Prêmio só pode ser concedido uma vez ao inventário de um participante");
+                else
+                    Require(i.Owner == "" && i.Custody is "world" or "recovery", "Novo loot deve nascer no mundo");
                 Require(!s.ConsumedItems.Contains(i.Id) && !s.Profiles.Any(p => p.Items.Any(x => x.Id == i.Id)) && !s.Raids.Where(x => x.Id != r.Id).Any(x => x.Items.Any(y => y.Id == i.Id)), "Identidade já registrada");
             }
             if (i.Custody is "inventory" or "result")
@@ -82,7 +89,7 @@ public static class RaidService
             var p = Profiles.Get(s, result.Profile);
             var kept = c.Items.Where(x => x.Owner == p.Id.ToString()).ToList();
             Require(kept.All(x => x.Custody == "result" && (result.Outcome == "extracted" || x.Slot is 8 or 9)), "Itens mantidos incompatíveis com resultado");
-            foreach (var x in kept) Return(p, x, participant.Kit == "basic");
+            Summarize(p, r, result.Outcome, kept, participant.Kit == "basic");
             p.Revision++; participant.Outcome = result.Outcome;
         }
         foreach (var i in c.Items.Where(x => x.Custody == "result" && activeOwners.Contains(x.Owner)))
@@ -98,8 +105,8 @@ public static class RaidService
         foreach (var active in r.Participants.Where(x => x.Outcome == "active"))
         {
             var p = Profiles.Get(s, active.Profile);
-            foreach (var i in r.Items.Where(x => x.Owner == p.Id.ToString() && x.Custody == "inventory" && x.Slot is 8 or 9))
-                Return(p, i, active.Kit == "basic");
+            var safe = r.Items.Where(x => x.Owner == p.Id.ToString() && x.Custody == "inventory" && x.Slot is 8 or 9);
+            Summarize(p, r, "abandoned", safe, active.Kit == "basic");
             p.Revision++; active.Outcome = "abandoned";
         }
         r.Closed = true; return r;
@@ -111,19 +118,35 @@ public static class RaidService
         new Item { Id = Guid.NewGuid(), Kind = 3, Slot = 1, Owner = p.Id.ToString() },
         new Item { Id = Guid.NewGuid(), Kind = 1, Slot = 2, Owner = p.Id.ToString() },
     ];
-    // A BASIC participant still owns its base gear: a colliding slot moves to the first free stash slot,
-    // and with a full stash the item is lost (never throw on a raid path; the unique slot index would 503).
-    static void Return(Profile p, Item i, bool remap)
+    static void Summarize(Profile profile, Raid raid, string outcome, IEnumerable<Item> kept, bool remap)
+    {
+        var returned = kept.OrderBy(i => i.Slot).ThenBy(i => i.Id).ToArray();
+        var held = returned.Select(i => i.Id).ToHashSet();
+        var stash = new List<int>();
+        var equipment = new List<int>();
+        var lost = raid.Items.Where(i => i.Custody == "inventory" && i.Owner == profile.Id.ToString() && !held.Contains(i.Id))
+            .Select(i => i.Kind).ToList();
+        foreach (var item in returned)
+        {
+            var slot = Return(profile, item, remap);
+            (slot < 0 ? lost : slot >= 100 ? stash : equipment).Add(item.Kind);
+        }
+        profile.LastRaid = new RaidSummary(raid.Id, outcome, [.. stash], [.. equipment], [.. lost]);
+    }
+
+    // BASIC participants retain their gear at home, so a collision uses a free stash slot.
+    static int Return(Profile p, Item i, bool remap)
     {
         var returned = i.Copy(); returned.Custody = "inventory";
         bool Free(int slot) => Inventory.Accepts(slot, returned.Kind) && !p.Items.Any(x => x.Slot == slot);
-        if (remap && !Free(returned.Slot))
+        if (i.Kind == Inventory.ObjectiveKind || remap && !Free(returned.Slot))
         {
             var slot = Enumerable.Range(100, 32).Where(Free).DefaultIfEmpty(-1).First();
-            if (slot < 0) return;
-            returned.Slot = slot;
+            if (slot >= 0) returned.Slot = slot;
+            else if (!Free(returned.Slot)) return -1;
         }
         p.Items.Add(returned);
+        return returned.Slot;
     }
     public static object ReadRaid(State s, Guid id) => Raid(s,id);
 }

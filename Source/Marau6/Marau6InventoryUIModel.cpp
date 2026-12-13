@@ -18,7 +18,11 @@ FString FMarau6InventoryUIModel::MoveReason(const TArray<FMarau6Item>& Items,int
     if(S==D)return TEXT("Movimentacao cancelada.");
     if(A->IsAmmo() && B && B->IsRifle())return B->Reserve<=Marau6Ammo::MaximumReserve-Marau6Ammo::BoxRounds?FString():TEXT("Reserva cheia: a caixa inteira precisa caber (limite 120).");
     auto Accepts=[](int32 Slot,const FMarau6Item& I){return Slot>=100 || Marau6Slots::Accepts(Slot,I);};
-    if(!Accepts(D,*A))return Marau6Slots::IsSafe(D)?TEXT("Rifles nao cabem no safe pocket."):TEXT("O espaco de arma aceita somente rifles.");
+        if (!Accepts(D, *A))
+    {
+        if (!Marau6Slots::IsSafe(D)) return TEXT("O espaço de arma aceita somente rifles.");
+        return A->IsObjective() ? TEXT("O módulo só cabe na mochila ou na stash.") : TEXT("Rifles nao cabem no safe pocket.");
+    }
     if(B && !Accepts(S,*B))return TEXT("Troca incompativel: os dois itens precisam caber nos destinos.");
     return FString();
 }
@@ -29,12 +33,13 @@ FString FMarau6InventoryUIModel::Details(const FMarau6Item& I)
         +(I.Durability<=0?TEXT("Sem condicao de disparar.\n\n"):TEXT("Automatico: segure o botao de disparo. Perde 1 ponto por disparo aceito.\n\n"))+TEXT("Recarregar nao repara.\nRifles nao cabem no safe pocket.");
     if(I.IsAmmo())return Info+TEXT("Caixa de 20 balas\n\nArraste sobre um rifle para abastecer sua reserva.\nLimite da reserva: 120 balas.\nA caixa e consumida inteira. Use R para carregar a arma.");
     if(I.Kind==EMarau6ItemKind::Supply)return Info+TEXT("Recupera ate 40 de vida\nTempo: 4 segundos\nUso unico\n\nUse na partida, parado no chao.\nMovimento ou dano interrompem a cura.\nVida cheia nao consome o item.");
-    return Info+TEXT("Material coletavel\n\nPode ser guardado e extraido.\nSem uso de crafting neste prototipo.");
+    if (I.IsObjective()) return Info + TEXT("Prêmio da carga selada da Triagem. Extraia para guardar na base.");
+    return Info + TEXT("Material de fabricação. Use duas peças da stash para fabricar um kit médico.");
 }
 FString FMarau6InventoryUIModel::ShortLabel(const FMarau6Item& I)
-{return I.IsRifle()?TEXT("RIFLE"):I.IsAmmo()?TEXT("MUN"):I.Kind==EMarau6ItemKind::Supply?TEXT("MED"):TEXT("MAT");}
+{return I.IsObjective()?TEXT("MÓDULO"):I.IsRifle()?TEXT("RIFLE"):I.IsAmmo()?TEXT("MUN"):I.Kind==EMarau6ItemKind::Supply?TEXT("MED"):TEXT("MAT");}
 FString FMarau6InventoryUIModel::Category(const FMarau6Item& I)
-{return I.IsRifle()?FString::Printf(TEXT("%.1f%%"),I.Durability/100.f):I.IsAmmo()?TEXT("20 BALAS"):I.Kind==EMarau6ItemKind::Supply?TEXT("SUPRIMENTOS"):TEXT("PE\u00C7AS");}
+{return I.IsObjective()?TEXT("PRÊMIO"):I.IsRifle()?FString::Printf(TEXT("%.1f%%"),I.Durability/100.f):I.IsAmmo()?TEXT("20 BALAS"):I.Kind==EMarau6ItemKind::Supply?TEXT("SUPRIMENTOS"):TEXT("PE\u00C7AS");}
 FMarau6ItemInspection FMarau6InventoryUIModel::Inspect(const FMarau6Item* I,int32 Slot)
 {
     FMarau6ItemInspection R;
@@ -57,10 +62,18 @@ FMarau6ItemInspection FMarau6InventoryUIModel::Inspect(const FMarau6Item* I,int3
         R.Lead=TEXT("Recupera at\u00E9 40 de vida em 4 segundos.");
         R.Body=TEXT("Use na partida, parado no ch\u00E3o.\nMovimento ou dano interrompem a cura.\nVida cheia n\u00E3o consome o item.");
     }
+    else if (I->IsObjective())
+    {
+        R.Category = TEXT("PRÊMIO DE INCURSÃO");
+        R.Title = TEXT("MÓDULO DE NAVEGAÇÃO");
+        R.Subtitle = TEXT("CARGA SELADA");
+        R.Lead = TEXT("Extraia com o módulo na mochila para guardá-lo na base.");
+        R.Body = TEXT("O módulo não cabe no safe pocket.");
+    }
     else
     {
         R.Category=TEXT("MATERIAL COLET\u00C1VEL");R.Title=TEXT("PE\u00C7AS");R.Subtitle=TEXT("RECUPERADAS EM INCURS\u00C3O");
-        R.Lead=TEXT("Pode ser guardado e extra\u00EDdo.");R.Body=TEXT("Sem uso de crafting neste prot\u00F3tipo.");
+        R.Lead=TEXT("Pode ser guardado e extra\u00EDdo.");R.Body=TEXT("Use duas peças da stash para fabricar um kit médico na base.");
     }
     return R;
 }

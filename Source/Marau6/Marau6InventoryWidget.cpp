@@ -161,6 +161,41 @@ TSharedRef<SWidget> UMarau6InventoryWidget::RebuildWidget()
         +SHorizontalBox::Slot().FillWidth(1)
         +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[KeyButton(TEXT("K"),TEXT("TROCAR KIT"),EKeys::K)];
 
+    auto AmmoAction = [PC]
+    {
+        return PC.IsValid() && PC->HasAmmoRecipe() ? EMarau6WorkshopAction::Ammo : EMarau6WorkshopAction::UnlockAmmo;
+    };
+    auto Workshop = SNew(SBox).Visibility_Lambda(BaseOnly)
+    [Panel(SNew(SHorizontalBox)
+        +SHorizontalBox::Slot().FillWidth(1).VAlign(VAlign_Center)
+        [SNew(SVerticalBox)
+            +SVerticalBox::Slot().AutoHeight()[Label(TEXT("BANCADA"), Marau6UI::Font(TEXT("Medium"), 14), Marau6UI::Text())]
+            +SVerticalBox::Slot().AutoHeight().Padding(0, 5, 0, 0)
+            [Live([PC] { return PC.IsValid() ? FString::Printf(TEXT("%d peças na stash"), PC->GetStashPartCount()) : FString(); },
+                Marau6UI::Font(TEXT("Regular"), 10), Marau6UI::Muted())]]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0, 0, 0)
+        [SNew(SButton).ButtonStyle(&Marau6UI::FlatButton()).ContentPadding(FMargin(10, 8))
+            .IsEnabled_Lambda([PC] { return PC.IsValid() && PC->CanUseWorkshop(EMarau6WorkshopAction::Medkit); })
+            .OnClicked_Lambda([PC] { if (auto* Player = PC.Get()) Player->UseWorkshop(EMarau6WorkshopAction::Medkit); return FReply::Handled(); })
+            [Label(TEXT("KIT MÉDICO · 2 PEÇAS"), Marau6UI::Font(TEXT("Medium"), 11), Marau6UI::BrassText())]]
+        +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(8, 0, 0, 0)
+        [SNew(SButton).ButtonStyle(&Marau6UI::FlatButton()).ContentPadding(FMargin(10, 8))
+            .IsEnabled_Lambda([PC, AmmoAction] { return PC.IsValid() && PC->CanUseWorkshop(AmmoAction()); })
+            .OnClicked_Lambda([PC, AmmoAction] { if (auto* Player = PC.Get()) Player->UseWorkshop(AmmoAction()); return FReply::Handled(); })
+            [Live([AmmoAction]
+            {
+                return FString(AmmoAction() == EMarau6WorkshopAction::Ammo
+                    ? TEXT("MUNIÇÃO · 2 PEÇAS") : TEXT("LIBERAR MUNIÇÃO · 1 MÓDULO"));
+            }, Marau6UI::Font(TEXT("Medium"), 11), Marau6UI::BrassText())]],
+        FMargin(16, 10))];
+
+    auto Summary = [PC] { return PC.IsValid() ? PC->GetLastRaidSummary() : FString(); };
+    auto Report = SNew(SBox).Visibility_Lambda([Summary]
+    {
+        return Summary().IsEmpty() ? EVisibility::Collapsed : EVisibility::HitTestInvisible;
+    })
+    [Panel(Live(Summary, Marau6UI::Font(TEXT("Regular"), 11), Marau6UI::Text()), FMargin(16, 12))];
+
     auto Groups=SNew(SWrapBox).UseAllottedSize(true).InnerSlotPadding(FVector2D(20,20));
     Groups->AddSlot().VAlign(VAlign_Top)[SNew(SBox).WidthOverride_Lambda([this]{return GroupWidth(0);})[Panel(SNew(SVerticalBox)
         +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("ARMA EQUIPADA"),[this]{return Occupancy(Marau6Slots::Weapon,1);})]
@@ -169,7 +204,7 @@ TSharedRef<SWidget> UMarau6InventoryWidget::RebuildWidget()
         +SVerticalBox::Slot().AutoHeight().Padding(0,12,0,0)[Grid(0,Marau6Slots::BackpackCount,4,72)]
         +SVerticalBox::Slot().AutoHeight().Padding(0,30,0,0)[Heading(TEXT("SAFE POCKET"),[this]{return Occupancy(Marau6Slots::SafeStart,Marau6Slots::SafeCount);})]
         +SVerticalBox::Slot().AutoHeight().Padding(0,12,0,0)[Grid(Marau6Slots::SafeStart,Marau6Slots::SafeCount,2,66)]
-        +SVerticalBox::Slot().AutoHeight().Padding(2,22,0,0)[Label(TEXT("Protegidos na morte \u00B7 Rifles n\u00E3o cabem."),Marau6UI::Font(TEXT("Regular"),9),Marau6UI::Muted())],
+        +SVerticalBox::Slot().AutoHeight().Padding(2,22,0,0)[Label(TEXT("Protegidos na morte \u00B7 Rifles e módulos não cabem."),Marau6UI::Font(TEXT("Regular"),9),Marau6UI::Muted())],
         FMargin(16,14,16,22))]];
     Groups->AddSlot().VAlign(VAlign_Top)[SNew(SBox).WidthOverride_Lambda([this]{return GroupWidth(1);}).Visibility_Lambda(BaseOnly)[Panel(SNew(SVerticalBox)
         +SVerticalBox::Slot().AutoHeight()[Heading(TEXT("STASH"),[this]{return Occupancy(100,32)+TEXT(" OCUPADOS");})]
@@ -240,7 +275,13 @@ TSharedRef<SWidget> UMarau6InventoryWidget::RebuildWidget()
             +SVerticalBox::Slot().AutoHeight()[Rule(Marau6UI::Rule())]
             +SVerticalBox::Slot().AutoHeight().Padding(20,14)[Keys]]]
         +SVerticalBox::Slot().AutoHeight().Padding(20,16,20,0)[Kits]
-        +SVerticalBox::Slot().FillHeight(1).Padding(20,14,8,10)[SNew(SScrollBox)+SScrollBox::Slot().Padding(0,0,12,0)[Groups]]
+        +SVerticalBox::Slot().FillHeight(1).Padding(20,14,8,10)
+        [SNew(SScrollBox)
+            +SScrollBox::Slot().Padding(0,0,12,0)
+            [SNew(SVerticalBox)
+                +SVerticalBox::Slot().AutoHeight()[Report]
+                +SVerticalBox::Slot().AutoHeight()[Workshop]
+                +SVerticalBox::Slot().AutoHeight().Padding(0,8,0,0)[Groups]]]
         +SVerticalBox::Slot().AutoHeight()[SNew(SBorder).BorderImage(Marau6UI::Bar()).Padding(0)[SNew(SVerticalBox)
             +SVerticalBox::Slot().AutoHeight()[Rule(Marau6UI::Rule())]
             +SVerticalBox::Slot().AutoHeight().Padding(20,0)[Footer]]];

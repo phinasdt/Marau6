@@ -15,7 +15,7 @@ public:
     int32 GetSpawnedCount() const { return Spawned.Num(); }
 private:
     FString CurrentRound;
-    TSet<FName> Spawned;
+    TSet<int32> Spawned;
     float NextCheck=0;
     virtual bool DoesSupportWorldType(EWorldType::Type T)const override{return T==EWorldType::Game || T==EWorldType::PIE;}
 };

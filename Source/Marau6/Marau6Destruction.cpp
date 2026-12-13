@@ -1,4 +1,5 @@
 #include "Marau6Destruction.h"
+#include "Marau6Arena.h"
 #include "Marau6DestructibleSection.h"
 #include "Marau6Persistence.h"
 #include "Marau6LootActor.h"
@@ -10,11 +11,24 @@
 
 void UMarau6Destruction::OnWorldBeginPlay(UWorld& W)
 {Super::OnWorldBeginPlay(W);if(W.GetNetMode()!=NM_Client && UMarau6Persistence::UsesPersistentBase(&W))EnsureArena();}
-int32 UMarau6Destruction::GetSectionCount()const
-{int32 Count=0;for(const auto& S:Sections)if(S.IsValid())++Count;return Count;}
+int32 UMarau6Destruction::GetWallCount()const
+{int32 Count=0;for(const auto& S:Walls)if(S.IsValid())++Count;return Count;}
 void UMarau6Destruction::EnsureArena()
 {
-    UWorld* W=GetWorld();if(!W || W->GetNetMode()==NM_Client || GetSectionCount()>0)return;
+    UWorld* W=GetWorld();if(!W || W->GetNetMode()==NM_Client || GetWallCount()>0)return;
+    if (Marau6Arena::IsTerminal(W))
+    {
+        for (TActorIterator<AMarau6DestructibleSection> It(W); It; ++It)
+        {
+            Walls.Add(*It);
+        }
+        if (Walls.Num() != 3 && !bReportedInvalidArena)
+        {
+            bReportedInvalidArena = true;
+            UE_LOG(LogTemp, Error, TEXT("The Terminal requires three placed destructible walls; found %d"), Walls.Num());
+        }
+        return;
+    }
     auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(W);if(!Nav || Nav->HasDirtyAreasQueued() || Nav->IsNavigationBuildInProgress())return;
     TArray<FVector> Candidates={FVector(0,-900,300),FVector(900,300,300),FVector(-900,0,300)};
     for(int32 X=-1200;X<=1200;X+=400)for(int32 Y=-1200;Y<=1200;Y+=400)Candidates.Add(FVector(X,Y,300));
@@ -40,20 +54,23 @@ void UMarau6Destruction::EnsureArena()
             for(int Side:{-1,1}){FNavLocation Approach;if(!Nav->ProjectPointToNavigation(Centers[N]+FVector(Side*220,0,-120),Approach,FVector(45,45,80)))Clear=false;}
         }
         if(!Clear)continue;
-        const int32 Group=Chosen.Num();Chosen.Add(Candidate);
-        for(int32 N=0;N<3;N++)
+        const int32 Index = Chosen.Num();
+        const FTransform Transform(FRotator::ZeroRotator, Centers[1]);
+        if (auto* Wall = W->SpawnActorDeferred<AMarau6DestructibleSection>(AMarau6DestructibleSection::StaticClass(), Transform))
         {
-            const FTransform Transform(FRotator::ZeroRotator,Centers[N]);
-            auto* S=W->SpawnActorDeferred<AMarau6DestructibleSection>(AMarau6DestructibleSection::StaticClass(),Transform);
-            if(S){S->SetArenaIdentity(Group,N);Sections.Add(S);S->FinishSpawning(Transform);UE_LOG(LogTemp,Display,TEXT("MARAU6_SECTION group=%d section=%d location=%s"),Group,N,*Centers[N].ToString());}
+            Chosen.Add(Candidate);
+            Wall->SetBarrierIndex(Index);
+            Walls.Add(Wall);
+            Wall->FinishSpawning(Transform);
+            UE_LOG(LogTemp, Display, TEXT("Marau6 wall %d at %s"), Index, *Centers[1].ToString());
         }
     }
-    if(GetSectionCount()!=9)UE_LOG(LogTemp,Error,TEXT("Marau6 destruction arena requires9 collision-free sections, created%d"),GetSectionCount());
+    if(GetWallCount()!=3)UE_LOG(LogTemp,Error,TEXT("Marau6 destruction arena requires 3 clear wall sites, created %d"),GetWallCount());
 }
 void UMarau6Destruction::ResetForRound(const FString& Round)
 {
     if(!GetWorld() || GetWorld()->GetNetMode()==NM_Client || GetWorld()->bIsTearingDown || Round.IsEmpty() || CurrentRound==Round)return;
-    bNavigationReady=false;ResetFrame=GFrameCounter;EnsureArena();for(TActorIterator<AMarau6DestructibleSection> It(GetWorld());It;++It)It->ResetSection();CurrentRound=Round;
+    bNavigationReady=false;ResetFrame=GFrameCounter;EnsureArena();for(TActorIterator<AMarau6DestructibleSection> It(GetWorld());It;++It)It->ResetWall();CurrentRound=Round;
     // Flush registration into the octree now; dirty tiles still build asynchronously.
     if(auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld()))Nav->ProcessPendingOctreeUpdates();
 }
@@ -63,10 +80,10 @@ void UMarau6Destruction::Tick(float)
     if(!GetWorld() || GetWorld()->GetNetMode()==NM_Client || GetWorld()->bIsTearingDown || CurrentRound.IsEmpty() || bNavigationReady || GFrameCounter<=ResetFrame+2)return;
     auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
     if(!Nav)return;
-    if(GetSectionCount()==0)
+    if(GetWallCount()==0)
     {
         EnsureArena();ResetFrame=GFrameCounter;Nav->ProcessPendingOctreeUpdates();return;
     }
-    if(GetSectionCount()!=9)return;
+    if(GetWallCount()!=3)return;
     if(!Nav->HasDirtyAreasQueued() && !Nav->IsNavigationBuildInProgress())bNavigationReady=true;
 }

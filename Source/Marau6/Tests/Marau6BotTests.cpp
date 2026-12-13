@@ -109,4 +109,43 @@ bool FMarau6BotReentrantTest::RunTest(const FString&)
     TestEqual(TEXT("One reward despite nested damage callback"),F.W->GetSubsystem<UMarau6ItemLedger>()->GetItemCount(),1);
     F.W->RemoveOnActorSpawnedHandler(Handle);return true;
 }
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(FMarau6BotHearingTest, "Marau6.Bots.HearingRangeAndMemory",
+    EAutomationTestFlags::EditorContext | EAutomationTestFlags::EngineFilter)
+
+bool FMarau6BotHearingTest::RunTest(const FString&)
+{
+    FBotWorld Fixture;
+    auto* Bot = Fixture.Bot();
+    auto* Player = Fixture.Player(FVector(-2480, 0, 100));
+    Bot->HearShot(*Player, Player->GetPawnViewLocation());
+    TestTrue(TEXT("A distant shot is ignored"), Bot->GetLastHeard().IsZero());
+
+    auto* Obstruction = Fixture.W->SpawnActor<AActor>();
+    auto* Wall = NewObject<UBoxComponent>(Obstruction);
+    Obstruction->SetRootComponent(Wall);
+    Wall->SetBoxExtent(FVector(30, 240, 180));
+    Wall->SetCollisionProfileName(TEXT("BlockAll"));
+    Wall->RegisterComponent();
+    Obstruction->SetActorLocation(FVector(-580, 0, 100));
+
+    Player->SetActorLocation(FVector(-1550, 0, 100));
+    Bot->HearShot(*Player, Player->GetPawnViewLocation());
+    TestTrue(TEXT("An intermediate shot behind cover is muffled"), Bot->GetLastHeard().IsZero());
+    Player->SetActorLocation(FVector(-860, 0, 100));
+    const FVector Sound = Player->GetPawnViewLocation();
+    Bot->HearShot(*Player, Sound);
+    Bot->StepAI();
+    TestEqual(TEXT("A close blocked shot is investigated"), Bot->GetBotState(), EMarau6BotState::Investigate);
+
+    Player->SetActorLocation(FVector(-1600, 0, 100));
+    Fixture.Advance(.9f);
+    Bot->StepAI();
+    TestEqual(TEXT("Sound memory remembers the shot, not the moving player"), Bot->GetLastHeard(), Sound);
+    TestEqual(TEXT("Unseen player is never shot at"), Bot->GetShotCount(), 0);
+    Fixture.Advance(4.3f);
+    Bot->StepAI();
+    TestEqual(TEXT("Investigation expires to patrol"), Bot->GetBotState(), EMarau6BotState::Patrol);
+    return true;
+}
 #endif

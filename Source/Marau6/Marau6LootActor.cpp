@@ -37,11 +37,23 @@ void AMarau6LootActor::SetItem(const FMarau6Item& Value) { if(HasAuthority()){It
 void AMarau6LootActor::OnRep_Item()
 {
     if(!Item.Id.IsValid()) return;
-    Label->SetText(FText::FromString(Item.IsAmmo()?TEXT("Municao | 20 balas"):Item.Name()));
+    // Cooked dedicated-server actors may not contain render-only components.
+    if(Label)Label->SetText(FText::FromString(Item.IsAmmo()?TEXT("Municao | 20 balas"):Item.Name()));
     if(Item.IsRifle())
     {
-        Mesh->SetStaticMesh(RifleMesh);Mesh->SetRelativeScale3D(FVector(.8));Mesh->SetRelativeRotation(FRotator(0,-90,0));
-        Mesh->SetRelativeLocation(FVector::ZeroVector);Bounds->SetBoxExtent(FVector(60,30,20));Label->SetRelativeLocation(FVector(0,0,40));
+        if(Mesh){Mesh->SetStaticMesh(RifleMesh);Mesh->SetRelativeScale3D(FVector(.8));Mesh->SetRelativeRotation(FRotator(0,-90,0));Mesh->SetRelativeLocation(FVector::ZeroVector);}
+        Bounds->SetBoxExtent(FVector(60,30,20));if(Label)Label->SetRelativeLocation(FVector(0,0,40));
+        return;
+    }
+    if (Item.IsObjective())
+    {
+        if (Label) Label->SetTextRenderColor(FColor(255, 184, 66));
+        if (Mesh)
+        {
+            Mesh->SetStaticMesh(BoxMesh);
+            Mesh->SetRelativeScale3D(FVector(.30, .22, .14));
+        }
+        Bounds->SetBoxExtent(FVector(20, 17, 12));
         return;
     }
     // Source models come in at very different units: about 30 cm medkit, 40 cm crate and scrap.
@@ -49,16 +61,15 @@ void AMarau6LootActor::OnRep_Item()
     const float Scale=Item.Kind==EMarau6ItemKind::Supply?1.4f:Item.IsAmmo()?.012f:.1f;
     if(!Look)
     {
-        Mesh->SetStaticMesh(BoxMesh);Mesh->SetRelativeScale3D(FVector(.35,.35,.25));Mesh->SetRelativeRotation(FRotator::ZeroRotator);
-        Mesh->SetRelativeLocation(FVector::ZeroVector);Bounds->SetBoxExtent(FVector(30,30,20));Label->SetRelativeLocation(FVector(0,0,40));
+        if(Mesh){Mesh->SetStaticMesh(BoxMesh);Mesh->SetRelativeScale3D(FVector(.35,.35,.25));Mesh->SetRelativeRotation(FRotator::ZeroRotator);Mesh->SetRelativeLocation(FVector::ZeroVector);}
+        Bounds->SetBoxExtent(FVector(30,30,20));if(Label)Label->SetRelativeLocation(FVector(0,0,40));
         return;
     }
     // Centre each model in the pickup box, whatever its pivot, and size the box to it.
     const FBox Box=Look->GetBoundingBox();const FVector Half=Box.GetExtent()*Scale;
-    Mesh->SetStaticMesh(Look);Mesh->SetRelativeScale3D(FVector(Scale));Mesh->SetRelativeRotation(FRotator::ZeroRotator);
-    Mesh->SetRelativeLocation(-Box.GetCenter()*Scale);
+    if(Mesh){Mesh->SetStaticMesh(Look);Mesh->SetRelativeScale3D(FVector(Scale));Mesh->SetRelativeRotation(FRotator::ZeroRotator);Mesh->SetRelativeLocation(-Box.GetCenter()*Scale);}
     Bounds->SetBoxExtent(FVector(FMath::Max(Half.X,15.),FMath::Max(Half.Y,15.),FMath::Max(Half.Z,10.)));
-    Label->SetRelativeLocation(FVector(0,0,Half.Z+25.));
+    if(Label)Label->SetRelativeLocation(FVector(0,0,Half.Z+25.));
 }
 void AMarau6LootActor::Consume() { if(HasAuthority()){SetActorHiddenInGame(true);SetActorEnableCollision(false);Destroy();} }
 void AMarau6LootActor::EndPlay(EEndPlayReason::Type Reason)

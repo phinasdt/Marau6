@@ -39,3 +39,6 @@ UpgradeLog*.html
 
 # Raw third-party asset downloads (source files, not imported assets)
 /_import/
+
+# Cook-generated file ordering logs
+/Build/*/FileOpenOrder/

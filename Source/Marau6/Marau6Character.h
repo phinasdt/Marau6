@@ -36,6 +36,7 @@ struct FMarau6RaidStatus
     GENERATED_BODY()
     UPROPERTY() EMarau6RaidState State = EMarau6RaidState::Active;
     UPROPERTY() double ExtractionEndServerTime = 0.0;
+    UPROPERTY() FName ExtractionSite;
 };
 
 /** One replicated snapshot keeps the owner's counters and reload state together. */
@@ -292,6 +293,10 @@ public:
     bool FindRaidEntry(FVector& Location,FRotator& Rotation) const;
     bool IsAtBase() const { return bAtBase; }
     float GetExtractionSecondsRemaining() const;
+    FName GetExtractionSite() const { return RaidStatus.ExtractionSite; }
+    UFUNCTION(Server, Reliable) void ServerOpenCargo();
+    UFUNCTION(Server, Reliable) void ServerActivateExtraction();
+    FString GetExtractionCountdownText() const;
     
     /** Current health is read-only outside the server damage handler. */
     UFUNCTION(BlueprintPure, Category = "Health")

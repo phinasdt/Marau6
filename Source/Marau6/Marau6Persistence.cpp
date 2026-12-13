@@ -1,6 +1,10 @@
 #include "Marau6Persistence.h"
+#include "Marau6RuntimePaths.h"
 #include "Marau6Bots.h"
+#include "Marau6Arena.h"
+#include "Marau6CargoCache.h"
 #include "Marau6Destruction.h"
+#include "Marau6ExtractionZone.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 #if PLATFORM_WINDOWS
@@ -19,6 +23,7 @@
 #include "Misc/Paths.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformFileManager.h"
+#include "Engine/Engine.h"
 #include "Engine/World.h"
 #include "EngineUtils.h"
 #include "GameFramework/GameModeBase.h"
@@ -33,7 +38,8 @@ TSharedPtr<FJsonObject> Operation()
 bool UMarau6Persistence::UsesPersistentBase(const UWorld* World)
 {
     // Untitled automation fixture worlds intentionally retain the isolated combat mode.
-    return World && World->IsGameWorld() && World->GetPackage()->GetName().Contains(TEXT("Lvl_FirstPerson"));
+    return World && World->IsGameWorld() &&
+        (Marau6Arena::IsTerminal(World) || World->GetPackage()->GetName().Contains(TEXT("Lvl_FirstPerson")));
 }
 FString UMarau6Persistence::Encode(const TSharedPtr<FJsonObject>& O)
 {FString Out;FJsonSerializer::Serialize(O.ToSharedRef(),TJsonWriterFactory<>::Create(&Out));return Out;}
@@ -56,45 +62,43 @@ void UMarau6Persistence::Fail(const FString& Message)
 void UMarau6Persistence::OnWorldBeginPlay(UWorld& World)
 {
     Super::OnWorldBeginPlay(World);
-    bEnabled=UsesPersistentBase(&World) && World.GetNetMode()!=NM_Client;
-    if(!bEnabled) return;
-    JournalPath=FPaths::Combine(FPaths::ProjectSavedDir(),TEXT("Persistence/current.json"));
-#if WITH_EDITOR
-    const bool bIntegration=FParse::Param(FCommandLine::Get(),TEXT("Marau6Integration"));
-    if(bIntegration){FString Run;FGuid TestRun;if(!FParse::Value(FCommandLine::Get(),TEXT("Marau6IntegrationRun="),Run) || !FGuid::Parse(Run,TestRun)){Fail(TEXT("Integration run ID required"));return;}JournalPath=FPaths::Combine(FPaths::ProjectSavedDir(),TEXT("Automation/Persistence"),TestRun.ToString()+TEXT(".json"));}
+    bEnabled = UsesPersistentBase(&World) && World.GetNetMode() != NM_Client;
+    if (!bEnabled) return;
+
+    // A disconnected client loads the default map without its net driver.
+    // Its retained remote URL still identifies it as a client, not a new host.
+    const auto* Context = GEngine ? GEngine->GetWorldContextFromWorld(&World) : nullptr;
+    if (World.GetNetMode() == NM_Standalone && Context && !Context->LastRemoteURL.Host.IsEmpty())
+    {
+        bEnabled = false;
+        return;
+    }
+    FMarau6RuntimePaths Runtime;
+#if WITH_EDITOR || (UE_SERVER && !UE_BUILD_SHIPPING)
+    constexpr bool bAllowIntegration=true;
 #else
-    const bool bIntegration=false;
+    constexpr bool bAllowIntegration=false;
 #endif
+    if(!FMarau6RuntimePaths::Resolve(FCommandLine::Get(),FPaths::ProjectDir(),FPaths::ProjectSavedDir(),bAllowIntegration,Runtime))
+    {Fail(Runtime.Error);return;}
+    JournalPath=Runtime.Journal;
+    const bool bIntegration=Runtime.bIntegration;
 #if PLATFORM_WINDOWS
     const FString LockName=FString::Printf(TEXT("Local\\Marau6Persistence-%u"),GetTypeHash(FPaths::ConvertRelativePathToFull(JournalPath)));
     ServerLock=::CreateMutexW(nullptr,true,*LockName);
     if(!ServerLock || ::GetLastError()==ERROR_ALREADY_EXISTS){if(ServerLock)::CloseHandle(ServerLock);ServerLock=nullptr;Fail(TEXT("Ja existe outro servidor usando este diario"));return;}
 #endif
     FString Text;
-    const FString ConfigPath=FPaths::Combine(FPaths::ProjectDir(),bIntegration?TEXT("LocalSettings/integration-server.json"):TEXT("LocalSettings/server.json"));
+    const FString ConfigPath=Runtime.Config;
     if(!FFileHelper::LoadFileToString(Text,*ConfigPath))
     {Fail(TEXT("Backend nao preparado: execute scripts/Start-Marau6.ps1"));return;}
     auto Config=Parse(Text);
     if(!Config || !Config->TryGetStringField(TEXT("apiKey"),Key) || !Config->TryGetStringField(TEXT("url"),Url) || Url!=(bIntegration?TEXT("http://127.0.0.1:5187"):TEXT("http://127.0.0.1:5186")) || Key.Len()<32)
     {Fail(TEXT("Configuracao local do servidor invalida"));return;}
-    // Keep the immutable seed locations separately from discarded loot.
-    for(TActorIterator<AMarau6LootActor> It(&World);It;++It)
-    {
-        auto O=MakeShared<FJsonObject>();O->SetNumberField(TEXT("kind"),static_cast<int32>(It->GetSeedKind()));
-        const FVector P=It->GetActorLocation();O->SetNumberField(TEXT("x"),P.X);O->SetNumberField(TEXT("y"),P.Y);O->SetNumberField(TEXT("z"),P.Z);
-        SeedTransforms.Add(MakeShared<FJsonValueObject>(O));
-    }
-    // Supplement the authored arena with ammo near each original rifle seed.
-    // Cache these positions just like map loot so every round receives fresh GUIDs.
-    const int32 AuthoredSeeds=SeedTransforms.Num();
-    for(int32 N=0;N<AuthoredSeeds;N++)
-    {
-        auto Source=SeedTransforms[N]->AsObject();if(Source->GetIntegerField(TEXT("kind"))!=0)continue;
-        const FVector Position(Source->GetNumberField(TEXT("x")),Source->GetNumberField(TEXT("y"))+100,Source->GetNumberField(TEXT("z")));
-        auto Seed=MakeShared<FJsonObject>();Seed->SetNumberField(TEXT("kind"),3);Seed->SetNumberField(TEXT("x"),Position.X);Seed->SetNumberField(TEXT("y"),Position.Y);Seed->SetNumberField(TEXT("z"),Position.Z);SeedTransforms.Add(MakeShared<FJsonValueObject>(Seed));
-        const FTransform Transform(FRotator::ZeroRotator,Position);auto* Box=World.SpawnActorDeferred<AMarau6LootActor>(AMarau6LootActor::StaticClass(),Transform);
-        if(Box){World.GetSubsystem<UMarau6ItemLedger>()->RegisterSeed(Box,EMarau6ItemKind::Ammo);Box->FinishSpawning(Transform);}
-    }
+    // Cache authored positions before play changes any loot custody.
+    for (TActorIterator<AMarau6LootActor> It(&World); It; ++It)
+        Seeds.Add({It->GetSeedKind(), It->GetActorLocation()});
+
     if(FPaths::FileExists(JournalPath))
     {
         if(!FFileHelper::LoadFileToString(Text,*JournalPath)){Fail(TEXT("Nao foi possivel ler o diario; entrada bloqueada"));return;}
@@ -141,7 +145,7 @@ void UMarau6Persistence::Tick(float Delta)
     if(bOpening && bRoundAcknowledged)
     {
         auto* Scenery=GetWorld()->GetSubsystem<UMarau6Destruction>();
-        if(Scenery && Scenery->IsReadyForRound()){bOpening=false;bRoundAcknowledged=false;bReady=true;CommitLedger();}
+        if(Scenery && Scenery->IsReadyForRound()){bOpening=false;bRoundAcknowledged=false;bReady=true;if(CommitLedger())UE_LOG(LogTemp,Display,TEXT("MARAU6_SERVER_READY raid=%s"),*RaidId);}
     }
     // Players arrive with a profile already chosen: the first free one (Perfil 1, then 2).
     // Automated tests pick profiles themselves.
@@ -178,10 +182,11 @@ void UMarau6Persistence::Pump()
                 else if(Reason.Contains(TEXT("Destino")) || Reason.Contains(TEXT("Troca")))LastCommandError=TEXT("Troca incompativel; escolha outro destino.");
                 else if(Reason.Contains(TEXT("pertence")))LastCommandError=TEXT("O item mudou de posicao; tente novamente.");
                 else if(Reason.Contains(TEXT("reservado")))LastCommandError=TEXT("Equipamento reservado na partida.");
+                else if(Reason.Contains(TEXT("stash")))LastCommandError=Reason;
             }
             if(LastCommandError.IsEmpty())LastCommandError=TEXT("Transferencia recusada; atualizando o inventario.");
             // Base conflicts are recoverable; authoritative raid conflicts need investigation.
-            if(Commands[0].Path.StartsWith(TEXT("/state/")) || Commands[0].Path==TEXT("/move"))
+            if(Commands[0].Path.StartsWith(TEXT("/state/")) || Commands[0].Path==TEXT("/move") || Commands[0].Path==TEXT("/craft/medkit"))
             {
                 auto Done=MoveTemp(Commands[0].Done);Commands.RemoveAt(0);
                 if(!SaveJournal()){Fail(TEXT("Falha ao atualizar diario"));return;}
@@ -200,21 +205,94 @@ void UMarau6Persistence::OpenRound()
     bOpening=true;bReady=false;Sequence=0;Entered.Empty();Submitted.Empty();Completed.Empty();
     RaidId=FGuid::NewGuid().ToString(EGuidFormats::DigitsWithHyphensLower);
     auto O=Operation();O->SetStringField(TEXT("raidId"),RaidId);
-    Queue(TEXT("/raids/open"),O,[this](const FString&){if(auto* Scenery=GetWorld()->GetSubsystem<UMarau6Destruction>())Scenery->ResetForRound(RaidId);if(auto* Bots=GetWorld()->GetSubsystem<UMarau6Bots>())Bots->ResetForRound(RaidId);bRoundAcknowledged=true;});
+    if (Marau6Arena::IsTerminal(GetWorld())) O->SetBoolField(TEXT("terminal"), true);
+    Queue(TEXT("/raids/open"), O, [this](const FString& Response) { PrepareRound(Response); });
 }
+
+bool UMarau6Persistence::SpawnSeed(EMarau6ItemKind Kind, FVector Position)
+{
+    const FTransform Transform(FRotator::ZeroRotator, Position);
+    auto* Loot = GetWorld()->SpawnActorDeferred<AMarau6LootActor>(AMarau6LootActor::StaticClass(), Transform,
+        nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (!Loot) return false;
+    GetWorld()->GetSubsystem<UMarau6ItemLedger>()->RegisterSeed(Loot, Kind);
+    Loot->FinishSpawning(Transform);
+    return true;
+}
+
+void UMarau6Persistence::PrepareRound(const FString& Response)
+{
+    UWorld* World = GetWorld();
+    const Marau6Arena::FLayout* Layout = nullptr;
+    if (Marau6Arena::IsTerminal(World))
+    {
+        const auto Raid = Parse(Response);
+        FGuid Round;
+        if (!Raid || !Raid->TryGetNumberField(TEXT("terminalLayout"), TerminalLayout)
+            || TerminalLayout < 0 || TerminalLayout >= Marau6Arena::LayoutCount || !FGuid::Parse(RaidId, Round))
+        {
+            Fail(TEXT("O backend não confirmou a configuração da rodada do Terminal."));
+            return;
+        }
+        Layout = &Marau6Arena::Layout(TerminalLayout);
+        if (!IsValid(CargoCache))
+        {
+            FActorSpawnParameters Spawn;
+            Spawn.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+            CargoCache = World->SpawnActor<AMarau6CargoCache>(Layout->Cargo, FRotator::ZeroRotator, Spawn);
+        }
+        if (!IsValid(CargoCache))
+        {
+            Fail(TEXT("Não foi possível preparar a carga selada."));
+            return;
+        }
+        CargoCache->ResetForRound(Round, TerminalLayout);
+        for (TActorIterator<AMarau6ExtractionZone> It(World); It; ++It) It->ResetForRound();
+        UE_LOG(LogTemp, Display, TEXT("MARAU6_TERMINAL_LAYOUT index=%d raid=%s cargo=%s"),
+            TerminalLayout, *RaidId, *Layout->Cargo.ToString());
+    }
+
+    // A single seed set is visible for the confirmed round, including on a fresh server.
+    World->GetSubsystem<UMarau6ItemLedger>()->ResetRound();
+    for (const auto& Seed : Seeds)
+    {
+        const FVector Position = Layout ? Layout->LootLocation(Seed.Position) : Seed.Position;
+        if (!SpawnSeed(Seed.Kind, Position) || (Seed.Kind == EMarau6ItemKind::Rifle &&
+            !SpawnSeed(EMarau6ItemKind::Ammo, Position + FVector(0, 100, 0))))
+        {
+            Fail(TEXT("Não foi possível preparar os itens da rodada."));
+            return;
+        }
+    }
+
+    if (auto* Scenery = World->GetSubsystem<UMarau6Destruction>()) Scenery->ResetForRound(RaidId);
+    if (auto* Bots = World->GetSubsystem<UMarau6Bots>()) Bots->ResetForRound(RaidId);
+    bRoundAcknowledged = true;
+}
+
 void UMarau6Persistence::Refresh(AMarau6PlayerController* PC,const FString& PreserveMessage)
 {
     if(!IsValid(PC) || PC->BaseProfile<1)return;
     PC->bBaseBusy=true;const int32 Profile=PC->BaseProfile;TWeakObjectPtr<AMarau6PlayerController> Weak=PC;
     if(!Queue(FString::Printf(TEXT("/state/%d"),Profile),nullptr,[Weak,Profile,PreserveMessage](const FString& Text)
-    {if(auto* C=Weak.Get();C && C->BaseProfile==Profile){C->bBaseBusy=false;C->BaseJson=Text;C->BaseMessage=!PreserveMessage.IsEmpty()?PreserveMessage:Text.IsEmpty()?TEXT("Nao foi possivel atualizar; tente 1/2"):TEXT("Base pronta");C->ForceNetUpdate();}}))PC->bBaseBusy=false;
+    {
+        if(auto* C=Weak.Get();C && C->BaseProfile==Profile)
+        {
+            // A returning profile must show its saved equipment rather than hide it behind a new basic-kit preview.
+            const bool bFirstLoad=C->BaseJson.IsEmpty();
+            C->bBaseBusy=false;C->BaseJson=Text;
+            if(bFirstLoad)
+                if(auto State=Parse(Text);State && State->GetIntegerField(TEXT("revision"))>0)C->bBasicKit=false;
+            C->BaseMessage=!PreserveMessage.IsEmpty()?PreserveMessage:Text.IsEmpty()?TEXT("Nao foi possivel atualizar; tente 1/2"):TEXT("Base pronta");C->ForceNetUpdate();
+        }
+    }))PC->bBaseBusy=false;
 }
 void UMarau6Persistence::SelectProfile(AMarau6PlayerController* PC,int32 Number)
 {
     if(!IsValid(PC) || PC->bInRaid || (Number!=1 && Number!=2))return;
     if(!bReady || bFatal){PC->BaseMessage=TEXT("Backend nao esta pronto. Aguarde; se nao conectar, use Iniciar-Marau6.cmd.");PC->ForceNetUpdate();return;}
     if(PC->bBaseBusy || bEntering){PC->BaseMessage=TEXT("Aguarde a operacao pendente antes de escolher o perfil.");PC->ForceNetUpdate();return;}
-    if(PC->BaseProfile!=0 && Entered.Contains(PC->BaseProfile)) {PC->BaseMessage=TEXT("Aguarde a proxima rodada para trocar de perfil");return;}
+    if(PC->BaseProfile!=0 && Entered.Contains(PC->BaseProfile) && !Completed.Contains(PC->BaseProfile)) {PC->BaseMessage=TEXT("Aguarde a proxima rodada para trocar de perfil");return;}
     auto Other=Claims.FindRef(Number);
     if(Other.IsValid() && Other.Get()!=PC){PC->BaseMessage=TEXT("Perfil ocupado pelo outro jogador");return;}
     if(PC->BaseProfile) Claims.Remove(PC->BaseProfile);
@@ -225,8 +303,18 @@ void UMarau6Persistence::SelectKit(AMarau6PlayerController* PC,bool bBasic)
     if(!IsValid(PC) || PC->bInRaid)return;
     if(!bReady || bFatal){PC->BaseMessage=TEXT("Backend nao esta pronto. Aguarde; se nao conectar, use Iniciar-Marau6.cmd.");PC->ForceNetUpdate();return;}
     // Only this player's own state matters: the kit is read when their entry request is built.
-    if(PC->bBaseBusy || (PC->BaseProfile!=0 && Entered.Contains(PC->BaseProfile)))
-    {PC->BaseMessage=TEXT("Aguarde a operacao pendente antes de trocar o kit.");PC->ForceNetUpdate();return;}
+    if (PC->bBaseBusy)
+    {
+        PC->BaseMessage = TEXT("Aguarde a confirmacao da sua operacao antes de trocar o kit.");
+        PC->ForceNetUpdate();
+        return;
+    }
+    if (Entered.Contains(PC->BaseProfile) && !Completed.Contains(PC->BaseProfile))
+    {
+        PC->BaseMessage = TEXT("O kit ja foi reservado para esta partida. Tente entrar novamente.");
+        PC->ForceNetUpdate();
+        return;
+    }
     PC->bBasicKit=bBasic;
     PC->BaseMessage=bBasic?TEXT("KIT BASICO: rifle novo 20/40; seu equipamento fica na base."):TEXT("KIT PERSONALIZADO: entra com o equipamento preparado.");
     PC->ForceNetUpdate();
@@ -254,6 +342,79 @@ void UMarau6Persistence::MoveBase(AMarau6PlayerController* PC,int32 Source,int32
     }))
     {PC->bBaseBusy=false;const FString Why=TEXT("Nao foi possivel confirmar; os itens foram preservados.");PC->BaseMessage=Why;if(*Completion)(*Completion)(false,Why);}
 }
+void UMarau6Persistence::UseWorkshop(AMarau6PlayerController* PC, EMarau6WorkshopAction Action, int32 Revision)
+{
+    if (!IsValid(PC) || !PC->IsInventoryAtBase() || PC->BaseProfile < 1) return;
+
+    const auto Notify = [PC](const TCHAR* Message)
+    {
+        PC->BaseMessage = Message;
+        PC->ForceNetUpdate();
+    };
+    if (!CanMutate() || PC->bBaseBusy || PC->BaseJson.IsEmpty())
+    {
+        Notify(TEXT("Aguarde a confirmação da operação na base."));
+        return;
+    }
+    if (PC->InventoryUIRevision() != Revision)
+    {
+        Notify(TEXT("A base mudou. Confira os itens e tente de novo."));
+        return;
+    }
+    if (const TCHAR* Requirement = PC->WorkshopRequirement(Action))
+    {
+        Notify(Requirement);
+        return;
+    }
+
+    const TCHAR* Path = nullptr;
+    const TCHAR* Confirmation = nullptr;
+    switch (Action)
+    {
+    case EMarau6WorkshopAction::Medkit:
+        Path = TEXT("/craft/medkit");
+        Confirmation = TEXT("Kit médico fabricado e guardado na stash.");
+        break;
+    case EMarau6WorkshopAction::UnlockAmmo:
+        Path = TEXT("/craft/unlock-ammo");
+        Confirmation = TEXT("Módulo usado. Receita de munição desbloqueada para este perfil.");
+        break;
+    case EMarau6WorkshopAction::Ammo:
+        Path = TEXT("/craft/ammo");
+        Confirmation = TEXT("Caixa de munição fabricada e guardada na stash.");
+        break;
+    default:
+        return;
+    }
+
+    auto Body = Operation();
+    Body->SetNumberField(TEXT("profile"), PC->BaseProfile);
+    Body->SetNumberField(TEXT("revision"), Revision);
+    PC->bBaseBusy = true;
+    Notify(TEXT("Salvando na bancada..."));
+    const TWeakObjectPtr<AMarau6PlayerController> Weak = PC;
+    const int32 Profile = PC->BaseProfile;
+    if (!Queue(Path, Body, [this, Weak, Profile, Confirmation](const FString& Response)
+    {
+        auto* Player = Weak.Get();
+        if (!Player || Player->BaseProfile != Profile) return;
+
+        Player->bBaseBusy = false;
+        if (Response.IsEmpty())
+        {
+            Refresh(Player, LastCommandError);
+            return;
+        }
+        Player->BaseJson = Response;
+        Player->BaseMessage = Confirmation;
+        Player->ForceNetUpdate();
+    }))
+    {
+        PC->bBaseBusy = false;
+        Notify(TEXT("A operação da bancada não foi confirmada."));
+    }
+}
+
 void UMarau6Persistence::EnterRaid(AMarau6PlayerController* PC)
 {
     if(!IsValid(PC) || PC->bInRaid)return;
@@ -274,7 +435,7 @@ void UMarau6Persistence::EnterRaid(AMarau6PlayerController* PC)
             if(PC->bInRaid && !CommitLedger()){EntryPawn->SetAtBase(true);PC->bInRaid=false;}
             PC->ForceNetUpdate();return;
         }
-        PC->BaseMessage=TEXT("Entrada utilizada. Aguarde o outro perfil e use N para nova rodada.");return;
+        PC->BaseMessage=TEXT("Entrada utilizada. Use N para nova rodada depois que os participantes terminarem.");PC->ForceNetUpdate();return;
     }
     FVector EntryLocation;FRotator EntryRotation;
     if(!EntryPawn || !EntryPawn->FindRaidEntry(EntryLocation,EntryRotation))
@@ -283,17 +444,31 @@ void UMarau6Persistence::EnterRaid(AMarau6PlayerController* PC)
     auto O=Operation();O->SetStringField(TEXT("raidId"),RaidId);O->SetNumberField(TEXT("profile"),PC->BaseProfile);O->SetNumberField(TEXT("revision"),State->GetIntegerField(TEXT("revision")));
     // Only a basic entry names its kit, so custom entries keep their original body and receipt.
     if(PC->bBasicKit)O->SetStringField(TEXT("kit"),TEXT("basic"));
-    bEntering=true;PC->BaseMessage=TEXT("Reservando equipamento...");TWeakObjectPtr<AMarau6PlayerController> Weak=PC;const int32 Number=PC->BaseProfile;
-    Queue(TEXT("/raids/enter"),O,[this,Weak,Number](const FString& Text)
+    bEntering = true;
+    PC->bBaseBusy = true;
+    PC->BaseMessage = TEXT("Reservando equipamento. Aguarde a confirmacao para alterar o kit.");
+    PC->ForceNetUpdate();
+    const TWeakObjectPtr<AMarau6PlayerController> Weak = PC;
+    const int32 Number = PC->BaseProfile;
+    if (!Queue(TEXT("/raids/enter"),O,[this,Weak,Number](const FString& Text)
     {
         bEntering=false;auto Reply=Parse(Text);if(!Reply){Fail(TEXT("Resposta de entrada invalida"));return;}
-        Entered.Add(Number);auto* C=Weak.Get();
+        Entered.Add(Number);
+        auto* C = Weak.Get();
+        if (C && Claims.FindRef(Number).Get() != C)
+        {
+            C = nullptr;
+        }
+        if (C)
+        {
+            C->bBaseBusy = false;
+        }
 
         const auto Profile=Reply->GetObjectField(TEXT("profile"));FGuid Owner;FGuid::Parse(Profile->GetStringField(TEXT("id")),Owner);
         TArray<FMarau6Item> Equipment;
         for(const auto& V:Reply->GetArrayField(TEXT("items")))
         {auto I=V->AsObject();FMarau6Item Item;FGuid::Parse(I->GetStringField(TEXT("id")),Item.Id);Item.Kind=static_cast<EMarau6ItemKind>(I->GetIntegerField(TEXT("kind")));Item.Slot=I->GetIntegerField(TEXT("slot"));Item.Magazine=I->GetIntegerField(TEXT("magazine"));Item.Reserve=I->GetIntegerField(TEXT("reserve"));if(Item.IsRifle())I->TryGetNumberField(TEXT("durability"),Item.Durability);Equipment.Add(Item);}
-        if(!C)
+        if(!C || !C->GetPawn())
         {
             if(!GetWorld()->GetSubsystem<UMarau6ItemLedger>()->AbandonReserved(Owner,Equipment))Fail(TEXT("Nao foi possivel registrar a desistencia; diario preservado"));
             FlushDeferredDeaths();
@@ -302,11 +477,17 @@ void UMarau6Persistence::EnterRaid(AMarau6PlayerController* PC)
         auto* Pawn=Cast<AMarau6Character>(C->GetPawn());
         if(!Pawn || !GetWorld()->GetSubsystem<UMarau6ItemLedger>()->Import(Pawn->GetInventory(),Owner,Equipment)) {Fail(TEXT("Falha ao importar equipamento reservado"));return;}
         C->BaseJson=Encode(Profile);C->bInRaid=Pawn->SetAtBase(false);
-        if(!C->bInRaid)C->BaseMessage=TEXT("Equipamento reservado; ponto ocupado. B tenta a entrada novamente.");
+        C->BaseMessage=C->bInRaid?TEXT("Entrada confirmada."):TEXT("Equipamento reservado; ponto ocupado. B tenta a entrada novamente.");
         C->ForceNetUpdate();
         if(!CommitLedger()){Pawn->SetAtBase(true);C->bInRaid=false;}
         FlushDeferredDeaths();
-    });
+    }))
+    {
+        bEntering = false;
+        PC->bBaseBusy = false;
+        PC->BaseMessage = TEXT("Nao foi possivel registrar a entrada. Aguarde a recuperacao do servidor.");
+        PC->ForceNetUpdate();
+    }
 }
 bool UMarau6Persistence::CommitLedger()
 {
@@ -332,23 +513,19 @@ void UMarau6Persistence::AckSnapshot(const TArray<int32>& Ended)
     {
         Completed.Add(N);
         if(auto* C=Claims.FindRef(N).Get())
-        {C->bInRaid=false;C->BaseMessage=TEXT("Resultado salvo. Organize a base enquanto aguarda a proxima rodada.");if(auto* P=Cast<AMarau6Character>(C->GetPawn()))P->SetAtBase(true);C->ForceNetUpdate();Refresh(C);}
+        {C->bInRaid=false;C->BaseMessage=TEXT("Resultado salvo. Organize a base enquanto aguarda a proxima rodada.");if(auto* P=Cast<AMarau6Character>(C->GetPawn())){if(GetWorld()->GetSubsystem<UMarau6ItemLedger>()->IsExtracted(P->GetInventory()->GetSessionInventoryId()))C->bBasicKit=false;P->SetAtBase(true);}C->ForceNetUpdate();Refresh(C,C->BaseMessage);}
     }
 }
 void UMarau6Persistence::NextRound(AMarau6PlayerController* PC)
 {
     if(!IsValid(PC) || PC->bInRaid)return;
     if(!bReady || bFatal){PC->BaseMessage=TEXT("Backend nao esta pronto. Aguarde; se nao conectar, use Iniciar-Marau6.cmd.");PC->ForceNetUpdate();return;}
-    if(Completed.Num()!=2){PC->BaseMessage=TEXT("N abre outra rodada somente depois que os dois perfis terminarem a atual.");PC->ForceNetUpdate();return;}
+    bool bAllFinished=!Entered.IsEmpty();
+    for(int32 Number:Entered)if(!Completed.Contains(Number))bAllFinished=false;
+    if(!bAllFinished){PC->BaseMessage=TEXT("Nova rodada disponivel depois que todos os participantes da atual terminarem.");PC->ForceNetUpdate();return;}
     if(bEntering || !IsSettled()){PC->BaseMessage=TEXT("Aguarde a confirmacao dos resultados antes da nova rodada.");PC->ForceNetUpdate();return;}
     bReady=false;auto O=Operation();O->SetStringField(TEXT("raidId"),RaidId);
-    Queue(TEXT("/raids/close"),O,[this](const FString&)
-    {
-        GetWorld()->GetSubsystem<UMarau6ItemLedger>()->ResetRound();
-        for(const auto& V:SeedTransforms)
-        {auto O=V->AsObject();const FTransform T(FRotator::ZeroRotator,FVector(O->GetNumberField(TEXT("x")),O->GetNumberField(TEXT("y")),O->GetNumberField(TEXT("z"))));auto* A=GetWorld()->SpawnActorDeferred<AMarau6LootActor>(AMarau6LootActor::StaticClass(),T);if(A){GetWorld()->GetSubsystem<UMarau6ItemLedger>()->RegisterSeed(A,static_cast<EMarau6ItemKind>(O->GetIntegerField(TEXT("kind"))));A->FinishSpawning(T);}}
-        OpenRound();
-    });
+    Queue(TEXT("/raids/close"),O,[this](const FString&){ OpenRound(); });
 }
 void UMarau6Persistence::Disconnect(AMarau6PlayerController* PC)
 {

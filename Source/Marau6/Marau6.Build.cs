@@ -24,7 +24,7 @@ public class Marau6 : ModuleRules
 		PrivateDependencyModuleNames.AddRange(new string[] { });
         if (Target.bBuildEditor)
         {
-            PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "BlueprintGraph", "AssetTools" });
+            PrivateDependencyModuleNames.AddRange(new string[] { "UnrealEd", "BlueprintGraph", "AssetTools", "NetCore" });
         }
 
 		PublicIncludePaths.AddRange(new string[] {

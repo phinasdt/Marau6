@@ -7,6 +7,7 @@
 #include "Settings/LevelEditorPlaySettings.h"
 #include "Marau6PlayerController.h"
 #include "Marau6Character.h"
+#include "Marau6InventoryComponent.h"
 #include "Components/CapsuleComponent.h"
 #include "GameFramework/CharacterMovementComponent.h"
 #include "GameFramework/PlayerStart.h"
@@ -53,24 +54,47 @@ public:
 };
 class FPIEEnterCheck : public IAutomationLatentCommand
 {
-    TSharedPtr<FPIERegression> Data;double Started=FPlatformTime::Seconds(),LastSent=0;
+    TSharedPtr<FPIERegression> Data;
+    TMap<int32,FMarau6Item> ReservedRifles;
+    double Started=FPlatformTime::Seconds(),LastSent=0;
 public:
     explicit FPIEEnterCheck(TSharedPtr<FPIERegression> In):Data(In){}
     virtual bool Update() override
     {
-        const double Now=FPlatformTime::Seconds();int32 Entered=0;
+        const double Now=FPlatformTime::Seconds();
+        TArray<AMarau6PlayerController*, TInlineAllocator<2>> Entered;
         for(const auto& C:GEngine->GetWorldContexts())
         {
             UWorld* W=C.World();if(!W || W->WorldType!=EWorldType::PIE || W->GetNetMode()!=NM_Client)continue;
             for(TActorIterator<AMarau6PlayerController> It(W);It;++It)if(It->IsLocalController())
             {
-                if(!It->IsInRaid()){if(Now-LastSent>.25)It->ServerEnterRaid();continue;}
-                if(auto* P=Cast<AMarau6Character>(It->GetPawn());P && P->CanParticipate() && P->HasEquippedRifle())
-                {++Entered;Data->Test->TestEqual(TEXT("Reserved rifle ammo replicated to remote client"),P->GetMagazineAmmo(),10);}
+                if(!It->IsInRaid())
+                {
+                    if(const auto* Rifle=It->InventoryUIItemAt(Marau6Slots::Weapon))
+                        ReservedRifles.FindOrAdd(It->GetBaseProfile(), *Rifle);
+                    if(Now-LastSent>.25)It->ServerEnterRaid();
+                    continue;
+                }
+                if(auto* Pawn=Cast<AMarau6Character>(It->GetPawn());Pawn && Pawn->CanParticipate()
+                    && Pawn->HasEquippedRifle() && Pawn->GetInventory()->ItemAt(Marau6Slots::Weapon))
+                    Entered.Add(*It);
             }
         }
         if(Now-LastSent>.25)LastSent=Now;
-        if(Entered==2)return true;
+        if(Entered.Num()==2)
+        {
+            for(const auto* Client:Entered)
+            {
+                const auto* Expected=ReservedRifles.Find(Client->GetBaseProfile());
+                if(!Data->Test->TestNotNull(TEXT("Base supplied a reserved rifle for this client"), Expected))continue;
+                const auto* Pawn=CastChecked<AMarau6Character>(Client->GetPawn());
+                const auto* Rifle=Pawn->GetInventory()->ItemAt(Marau6Slots::Weapon);
+                Data->Test->TestEqual(TEXT("Reserved rifle identity replicated"), Rifle->Id, Expected->Id);
+                Data->Test->TestEqual(TEXT("Reserved rifle magazine replicated"), Pawn->GetMagazineAmmo(), Expected->Magazine);
+                Data->Test->TestEqual(TEXT("Reserved rifle reserve replicated"), Pawn->GetReserveAmmo(), Expected->Reserve);
+            }
+            return true;
+        }
         if(Now-Started>20){Data->Test->AddError(TEXT("Both remote clients must enter with reserved equipment"));return true;}
         return false;
     }

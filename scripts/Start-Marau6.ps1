@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Stop'
 # Compatible with Windows PowerShell 5.1 as well as PowerShell 7.
 function New-Marau6Secret([int]$Length) {
     $bytes = New-Object byte[] $Length
@@ -15,11 +15,16 @@ if (!(Test-Path -LiteralPath $settingsFile)) {
     $settings | ConvertTo-Json | Set-Content -LiteralPath $settingsFile -Encoding utf8
 }
 $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+. (Join-Path $PSScriptRoot 'Marau6Database.ps1')
+$dbPort=Get-Marau6DatabasePort $settings
+$env:MARAU6_DB_PORT=$dbPort
 $env:MARAU6_DB_PASSWORD = $settings.password
 $env:MARAU6_API_KEY = $settings.apiKey
-$env:MARAU6_DB = "Host=127.0.0.1;Port=55436;Database=marau6;Username=marau6;Password=$($settings.password)"
+$env:MARAU6_DB = "Host=127.0.0.1;Port=$dbPort;Database=marau6;Username=marau6;Password=$($settings.password)"
 $compose = Join-Path $root 'infra/compose.yaml'
-& docker compose -p marau6 -f $compose up -d --wait postgres
+$nativePreference=$ErrorActionPreference
+    try{$ErrorActionPreference='Continue'; & docker compose -p marau6 -f $compose up -d --wait postgres}
+    finally{$ErrorActionPreference=$nativePreference}
 if ($LASTEXITCODE -ne 0) { throw 'Não foi possível iniciar o PostgreSQL exclusivo do Marau6.' }
 
 $dll = Join-Path $root 'Backend/Marau6.Backend/bin/Release/net10.0/Marau6.Backend.dll'
@@ -48,4 +53,4 @@ for ($attempt=0; $attempt -lt 15; $attempt++) {
     } catch { Start-Sleep -Milliseconds 200 }
 }
 if (!$ready) { throw 'Backend Marau6 nao respondeu. Consulte LocalSettings/backend-error.log.' }
-Write-Host 'Marau6 pronto. Abra o projeto na Unreal; no Play, escolha os perfis com 1 e 2.'
+Write-Host 'Backend Marau6 pronto.'

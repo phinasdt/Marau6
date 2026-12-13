@@ -17,6 +17,36 @@
 #include "GameFramework/PlayerInput.h"
 #include "InputCoreTypes.h"
 
+namespace
+{
+FString SummarizeKinds(const FJsonObject& Report, const TCHAR* Field)
+{
+    const TArray<TSharedPtr<FJsonValue>>* Values = nullptr;
+    if (!Report.TryGetArrayField(Field, Values)) return TEXT("—");
+
+    constexpr int32 KindCount = static_cast<int32>(EMarau6ItemKind::NavigationModule) + 1;
+    int32 Counts[KindCount] = {};
+    for (const auto& Entry : *Values)
+    {
+        double Number = 0.;
+        if (Entry->TryGetNumber(Number) && Number >= 0 && Number < KindCount)
+        {
+            ++Counts[static_cast<int32>(Number)];
+        }
+    }
+
+    TArray<FString> Entries;
+    for (int32 Kind = 0; Kind < KindCount; ++Kind)
+    {
+        if (Counts[Kind] == 0) continue;
+        FMarau6Item Item;
+        Item.Kind = static_cast<EMarau6ItemKind>(Kind);
+        Entries.Add(FString::Printf(TEXT("%d× %s"), Counts[Kind], *Item.Name()));
+    }
+    return Entries.IsEmpty() ? FString(TEXT("—")) : FString::Join(Entries, TEXT(" · "));
+}
+}
+
 bool AMarau6PlayerController::IsInventoryAtBase() const {return bUseBase && !bInRaid;}
 bool AMarau6PlayerController::IsInventoryVisible() const
 {const auto* C=Cast<AMarau6Character>(GetPawn());return IsInventoryAtBase() || (C && C->IsInventoryOpen());}
@@ -31,11 +61,22 @@ const TArray<FMarau6Item>& AMarau6PlayerController::GetInventoryUIItems() const
     {if(const auto* C=Cast<AMarau6Character>(GetPawn()))return C->GetInventory()->GetSnapshot().Items;static const TArray<FMarau6Item> Empty;return Empty;}
     if(CachedInventoryJson!=BaseJson)
     {
-        CachedInventoryJson=BaseJson;CachedBaseItems.Empty();CachedBaseRevision=0;
+        CachedInventoryJson=BaseJson;CachedBaseItems.Empty();CachedBaseRevision=0;CachedLastRaidSummary.Reset();bCachedAmmoRecipe=false;
         TSharedPtr<FJsonObject> O;const TArray<TSharedPtr<FJsonValue>>* Values=nullptr;
         if(FJsonSerializer::Deserialize(TJsonReaderFactory<>::Create(BaseJson),O) && O)
         {
             O->TryGetNumberField(TEXT("revision"),CachedBaseRevision);
+            O->TryGetBoolField(TEXT("ammoRecipeUnlocked"), bCachedAmmoRecipe);
+            const TSharedPtr<FJsonObject>* Report = nullptr;
+            if (O->TryGetObjectField(TEXT("lastRaid"), Report) && Report->IsValid())
+            {
+                const FString Outcome = (*Report)->GetStringField(TEXT("outcome"));
+                const TCHAR* Result = Outcome == TEXT("extracted") ? TEXT("EXTRAÇÃO CONFIRMADA")
+                    : Outcome == TEXT("eliminated") ? TEXT("ELIMINADO") : TEXT("INCURSÃO ABANDONADA");
+                CachedLastRaidSummary = FString::Printf(TEXT("%s\nStash   %s\nEquipamento   %s\nPerdidos   %s"),
+                    Result, *SummarizeKinds(**Report, TEXT("stash")), *SummarizeKinds(**Report, TEXT("equipment")),
+                    *SummarizeKinds(**Report, TEXT("lost")));
+            }
             if(O->TryGetArrayField(TEXT("items"),Values))for(const auto& V:*Values)
             {
                 auto J=V->AsObject();if(!J)continue;FMarau6Item I;FString Id;int32 Kind=0;
@@ -60,6 +101,67 @@ const TArray<FMarau6Item>& AMarau6PlayerController::GetInventoryUIItems() const
     }
     return CachedKitItems;
 }
+int32 AMarau6PlayerController::GetStashPartCount() const
+{
+    if (!IsInventoryAtBase()) return 0;
+    int32 Count = 0;
+    for (const auto& Item : GetInventoryUIItems())
+    {
+        if (Item.Slot >= 100 && Item.Kind == EMarau6ItemKind::Scrap) ++Count;
+    }
+    return Count;
+}
+
+FString AMarau6PlayerController::GetLastRaidSummary() const
+{
+    if (!IsInventoryAtBase()) return FString();
+    GetInventoryUIItems();
+    return CachedLastRaidSummary;
+}
+
+bool AMarau6PlayerController::HasAmmoRecipe() const
+{
+    if (!IsInventoryAtBase()) return false;
+    GetInventoryUIItems();
+    return bCachedAmmoRecipe;
+}
+
+const TCHAR* AMarau6PlayerController::WorkshopRequirement(EMarau6WorkshopAction Action) const
+{
+    switch (Action)
+    {
+    case EMarau6WorkshopAction::Medkit:
+        return GetStashPartCount() >= Marau6Craft::MedkitParts ? nullptr : TEXT("São necessárias duas peças na stash.");
+    case EMarau6WorkshopAction::UnlockAmmo:
+        if (HasAmmoRecipe()) return TEXT("Receita de munição já desbloqueada.");
+        return GetInventoryUIItems().ContainsByPredicate([](const FMarau6Item& Item) { return Item.Slot >= 100 && Item.IsObjective(); })
+            ? nullptr : TEXT("Coloque um módulo de navegação na stash.");
+    case EMarau6WorkshopAction::Ammo:
+        if (!HasAmmoRecipe()) return TEXT("Desbloqueie a receita de munição na bancada.");
+        return GetStashPartCount() >= Marau6Craft::AmmoParts ? nullptr : TEXT("São necessárias duas peças na stash.");
+    }
+    return TEXT("Ação de bancada inválida.");
+}
+
+bool AMarau6PlayerController::CanUseWorkshop(EMarau6WorkshopAction Action) const
+{
+    return IsInventoryAtBase() && !InventoryRequestPending()
+        && BaseBackendStatus == TEXT("Backend conectado") && !WorkshopRequirement(Action);
+}
+
+void AMarau6PlayerController::UseWorkshop(EMarau6WorkshopAction Action)
+{
+    if (!CanUseWorkshop(Action)) return;
+    InventoryMessage.Reset();
+    ServerUseWorkshop(Action, InventoryUIRevision());
+}
+
+void AMarau6PlayerController::ServerUseWorkshop_Implementation(EMarau6WorkshopAction Action, int32 Revision)
+{
+    if (auto* Persistence = GetWorld()->GetSubsystem<UMarau6Persistence>())
+        Persistence->UseWorkshop(this, Action, Revision);
+}
+
 const FMarau6Item* AMarau6PlayerController::InventoryUIItemAt(int32 Slot) const
 {return GetInventoryUIItems().FindByPredicate([Slot](const auto& I){return I.Slot==Slot;});}
 int32 AMarau6PlayerController::InventoryUIRevision() const

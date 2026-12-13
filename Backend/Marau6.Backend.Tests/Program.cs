@@ -24,6 +24,116 @@ async Task<JsonObject> Post(string path, object body, HttpStatusCode expected = 
 string Id(JsonNode n) => n["id"]!.GetValue<string>();
 int Rev(JsonObject n) => n["revision"]!.GetValue<int>();
 JsonArray Items(JsonObject n) => n["items"]!.AsArray();
+if (args.Contains("--terminal-rotation"))
+{
+    var legacyOpen = new RaidCommand(Guid.NewGuid(), Guid.NewGuid());
+    var oldOpenJson = JsonSerializer.Serialize(new { legacyOpen.OperationId, legacyOpen.RaidId }, Store.Json);
+    var legacyReplay = await Post("/raids/open", legacyOpen);
+    var terminalLegacyReceipt = await Post("/raids/open", JsonSerializer.Deserialize<RaidCommand>(oldOpenJson, Store.Json)!);
+    Check(terminalLegacyReceipt["id"]!.GetValue<Guid>() == legacyOpen.RaidId && legacyReplay["terminalLayout"] is null
+        && oldOpenJson == JsonSerializer.Serialize(legacyOpen, Store.Json),
+        "legacy open receipt is compatible and does not consume a Terminal rotation");
+    await Post("/raids/close", new RaidCommand(Guid.NewGuid(), legacyOpen.RaidId));
+
+    var first = await Get(1);
+    var second = await Get(2);
+    Check(first["ammoRecipeUnlocked"] is null && second["ammoRecipeUnlocked"] is null, "old profile documents load with the ammo recipe locked");
+    await Post("/craft/ammo", new CraftCommand(Guid.NewGuid(), 1, Rev(first)), HttpStatusCode.Conflict);
+    await Post("/craft/unlock-ammo", new CraftCommand(Guid.NewGuid(), 1, Rev(first)), HttpStatusCode.Conflict);
+    Check(Rev(await Get(1)) == Rev(first), "locked recipe and missing module do not modify the profile");
+
+    async Task<RaidCommand> OpenTerminal(int expected)
+    {
+        var command = new RaidCommand(Guid.NewGuid(), Guid.NewGuid(), true);
+        var opened = await Post("/raids/open", command);
+        var replay = await Post("/raids/open", command);
+        Check(opened["terminalLayout"]!.GetValue<int>() == expected && JsonNode.DeepEquals(opened, replay),
+            $"Terminal commits rotation {expected} once per opening receipt");
+        return command;
+    }
+
+    var round0 = await OpenTerminal(0);
+    await Post("/raids/enter", new EnterCommand(Guid.NewGuid(), round0.RaidId, 1, Rev(first), "basic"));
+    await Post("/craft/unlock-ammo", new CraftCommand(Guid.NewGuid(), 1, Rev(await Get(1))), HttpStatusCode.Conflict);
+    var roundState = (await client.GetFromJsonAsync<JsonObject>($"/raids/{round0.RaidId}"))!;
+    var loot = Items(roundState);
+    var owner = first["id"]!.GetValue<string>();
+    loot.Add(JsonSerializerNode(new { id = round0.RaidId, kind = 4, slot = 3, owner, custody = "inventory" }));
+    await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = round0.RaidId, sequence = 1, items = loot, results = Array.Empty<Result>() });
+    foreach (var item in loot) item!["custody"] = "result";
+    await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = round0.RaidId, sequence = 2, items = loot, results = new[] { new Result(1, "extracted") } });
+    await Post("/raids/close", new RaidCommand(Guid.NewGuid(), round0.RaidId));
+    first = await Get(1);
+    Check(Items(first).Count(i => Id(i!) == round0.RaidId.ToString() && i!["slot"]!.GetValue<int>() >= 100) == 1,
+        "the real extracted objective reaches the stash once");
+
+    async Task<CraftCommand> Race(string path, int revision)
+    {
+        CraftCommand[] requests = [new(Guid.NewGuid(), 1, revision), new(Guid.NewGuid(), 1, revision)];
+        var outcomes = await Task.WhenAll(requests.Select(request => client.PostAsJsonAsync(path, request)));
+        Check(outcomes.Count(x => x.StatusCode == HttpStatusCode.OK) == 1 && outcomes.Count(x => x.StatusCode == HttpStatusCode.Conflict) == 1,
+            path + " commits once for two concurrent requests");
+        return requests[Array.FindIndex(outcomes, x => x.IsSuccessStatusCode)];
+    }
+
+    var unlock = await Race("/craft/unlock-ammo", Rev(first));
+    var unlockReceipt = await Post("/craft/unlock-ammo", unlock);
+    first = await Get(1);
+    Check(first["ammoRecipeUnlocked"]!.GetValue<bool>() && Items(first).All(i => Id(i!) != round0.RaidId.ToString())
+        && Rev(first) == Rev(unlockReceipt) && (await Get(2))["ammoRecipeUnlocked"] is null,
+        "one module unlocks the recipe for the winner only");
+    await Post("/craft/unlock-ammo", new CraftCommand(Guid.NewGuid(), 1, Rev(first)), HttpStatusCode.Conflict);
+
+    var parts = Items(first).Where(i => i!["kind"]!.GetValue<int>() == 2 && i["slot"]!.GetValue<int>() >= 100)
+        .OrderBy(i => i!["slot"]!.GetValue<int>()).Take(2).Select(i => Id(i!)).ToArray();
+    var beforeCraft = Items(first).Select(i => Id(i!)).ToHashSet();
+    var craftAmmo = await Race("/craft/ammo", Rev(first));
+    var ammoReceipt = await Post("/craft/ammo", craftAmmo);
+    first = await Get(1);
+    var newAmmo = Items(first).Single(i => !beforeCraft.Contains(Id(i!)))!;
+    var ammoId = Id(newAmmo);
+    Check(parts.Length == 2 && Items(first).All(i => !parts.Contains(Id(i!))) && newAmmo["kind"]!.GetValue<int>() == 3
+        && newAmmo["slot"]!.GetValue<int>() >= 100 && Rev(first) == Rev(ammoReceipt),
+        "one box is saved and exactly two stash parts are spent");
+    await Post("/craft/ammo", new CraftCommand(Guid.NewGuid(), 1, Rev(first)), HttpStatusCode.Conflict);
+
+    first = await Post("/move", new MoveCommand(Guid.NewGuid(), 1, Rev(first), Guid.Parse(ammoId), 8));
+    var round1 = await OpenTerminal(1);
+    var entered = await Post("/raids/enter", new EnterCommand(Guid.NewGuid(), round1.RaidId, 1, Rev(first)));
+    Check(entered["items"]!.AsArray().Count(i => Id(i!) == ammoId) == 1, "the crafted ammo identity enters the next layout");
+    var next = (await client.GetFromJsonAsync<JsonObject>($"/raids/{round1.RaidId}"))!;
+    var carriedItems = Items(next);
+    var armed = carriedItems.Single(i => i!["slot"]!.GetValue<int>() == 10)!;
+    int reserve = armed["reserve"]!.GetValue<int>() + 20;
+    armed["reserve"] = reserve;
+    var spentAmmo = carriedItems.Single(i => Id(i!) == ammoId)!;
+    spentAmmo["custody"] = "consumed";
+    spentAmmo["owner"] = "";
+    spentAmmo["slot"] = -1;
+    await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = round1.RaidId, sequence = 1, items = carriedItems, results = Array.Empty<Result>() });
+    foreach (var item in carriedItems.Where(i => i!["custody"]!.GetValue<string>() == "inventory")) item!["custody"] = "result";
+    await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = round1.RaidId, sequence = 2, items = carriedItems, results = new[] { new Result(1, "extracted") } });
+    await Post("/raids/close", new RaidCommand(Guid.NewGuid(), round1.RaidId));
+    first = await Get(1);
+    Check(Items(first).All(i => Id(i!) != ammoId)
+        && Items(first).Single(i => Id(i!) == Id(armed))!["reserve"]!.GetValue<int>() == reserve,
+        "using the box adds twenty rounds and does not return the consumed box");
+    foreach (int expected in new[] { 2, 0 })
+    {
+        var turn = await OpenTerminal(expected);
+        await Post("/raids/close", new RaidCommand(Guid.NewGuid(), turn.RaidId));
+    }
+    var report = Environment.GetEnvironmentVariable("MARAU6_TERMINAL_ROTATION_REPORT");
+    if (report != null)
+        await File.WriteAllTextAsync(report, JsonSerializer.Serialize(new
+        {
+            unlock, craftAmmo, unlockRevision = Rev(unlockReceipt), ammoRevision = Rev(ammoReceipt),
+            module = round0.RaidId, ammoId, parts, reserve, rifle = Id(armed)
+        }, Store.Json));
+    Console.WriteLine($"ALL {passed} TERMINAL ROTATION CONTRACT ASSERTIONS PASSED");
+    return;
+}
+
 // A receipt produced by the PRE-durability wire format, not the current Item serializer.
 var legacyBody=new {operationId=Guid.NewGuid(),raidId=Guid.NewGuid(),sequence=1L,items=new[]{new{id=Guid.NewGuid(),kind=0,slot=-1,magazine=10,reserve=30,owner="",custody="world"}},results=Array.Empty<object>()};
 var legacyJson=JsonSerializer.Serialize(legacyBody,Store.Json);
@@ -225,7 +335,7 @@ a=await Get(1);
 var restartBody=new {operationId=Guid.NewGuid(),profile=1,revision=Rev(a),item=Id(Items(a).First()!),destination=120};
 var restartResult=await Post("/move",restartBody);
 var replayFile=Environment.GetEnvironmentVariable("MARAU6_REPLAY_FILE");
-if(replayFile!=null)await File.WriteAllTextAsync(replayFile,System.Text.Json.JsonSerializer.Serialize(new {body=restartBody,response=restartResult}));
+if(replayFile!=null)await File.WriteAllTextAsync(replayFile,System.Text.Json.JsonSerializer.Serialize(new {body=restartBody,response=restartResult,extraction=snap}));
 // Real HTTP ammunition lifecycle: world -> inventory -> consumed -> extraction -> base.
 var ammoProfile=await Get(1);var ammoRaid=Guid.NewGuid();
 await Post("/raids/open",new{operationId=Guid.NewGuid(),raidId=ammoRaid});
@@ -281,5 +391,119 @@ await Post("/raids/close",new{operationId=Guid.NewGuid(),raidId=kitRaid});
 var kitAfter=await Get(1);var kitSlots=Items(kitAfter).Select(x=>x!["slot"]!.GetValue<int>()).ToList();
 Check(kitBase.All(x=>Items(kitAfter).Any(y=>Id(y!)==x.Item1 && y!["slot"]!.GetValue<int>()==x.Item2)) && Items(kitAfter).Single(x=>Id(x!)==Id(kitRifle))!["slot"]!.GetValue<int>() is >=100 and <132 && kitSlots.Distinct().Count()==kitSlots.Count,"basic extraction remaps kit rifle to free stash slot");
 Check(Items(kitAfter).Single(x=>Id(x!)==Id(kitRifle))!["reserve"]!.GetValue<int>()==60 && Items(kitAfter).Count(x=>Id(x!)==kitSpare)==1 && !Items(kitAfter).Any(x=>Id(x!)==kitBox||Id(x!)==kitMed) && Items(kitAfter).Count==kitBase.Count+2,"basic extraction keeps surviving kit and drops consumed kit");
+var terminal = Guid.NewGuid();
+await Post("/raids/open", new { operationId = Guid.NewGuid(), raidId = terminal });
+foreach (var number in new[] { 1, 2 })
+    await Post("/raids/enter", new { operationId = Guid.NewGuid(), raidId = terminal, profile = number, revision = Rev(await Get(number)), kit = "basic" });
+await Post("/craft/medkit", new { operationId = Guid.NewGuid(), profile = 1, revision = Rev(await Get(1)) }, HttpStatusCode.Conflict);
+Check(true, "craft is blocked for an active participant");
+
+var terminalState = (await client.GetFromJsonAsync<JsonObject>($"/raids/{terminal}"))!;
+var terminalItems = terminalState["items"]!.AsArray();
+Guid[] recoveredParts = [Guid.NewGuid(), Guid.NewGuid()];
+foreach (var part in recoveredParts)
+    terminalItems.Add(JsonSerializerNode(new { id = part, kind = 2, slot = -1, owner = "", custody = "world" }));
+await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = terminal, sequence = 1, items = terminalItems, results = Array.Empty<Result>() });
+
+JsonArray ProposedAward(string owner, Guid identity, int slot)
+{
+    var items = terminalItems.DeepClone().AsArray();
+    items.Add(JsonSerializerNode(new { id = identity, kind = 4, slot, owner, custody = "inventory" }));
+    return items;
+}
+foreach (var invalid in new[] { ProposedAward(ownerA, Guid.NewGuid(), 3), ProposedAward(ownerA, terminal, 8) })
+    await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = terminal, sequence = 2, items = invalid, results = Array.Empty<Result>() }, HttpStatusCode.Conflict);
+Check(true, "invalid prize identity and safe pocket award rejected");
+
+var awardRequests = new[] { ownerA, ownerB }.Select(owner => new
+{
+    operationId = Guid.NewGuid(), raidId = terminal, sequence = 2L, items = ProposedAward(owner, terminal, 3), results = Array.Empty<Result>()
+}).ToArray();
+var awardRace = await Task.WhenAll(awardRequests.Select(request => client.PostAsJsonAsync("/raids/snapshot", request)));
+Check(awardRace.Count(r => r.StatusCode == HttpStatusCode.OK) == 1 && awardRace.Count(r => r.StatusCode == HttpStatusCode.Conflict) == 1,
+    "two competing prize snapshots have one winner");
+var winnerIndex = Array.FindIndex(awardRace, r => r.StatusCode == HttpStatusCode.OK);
+var winnerNumber = winnerIndex + 1;
+var loserNumber = winnerNumber == 1 ? 2 : 1;
+var winningOwner = winnerNumber == 1 ? ownerA : ownerB;
+await Post("/raids/snapshot", awardRequests[winnerIndex]);
+var wonItems = awardRequests[winnerIndex].items;
+for (int n = 0; n < recoveredParts.Length; n++)
+{
+    var part = wonItems.Single(i => Id(i!) == recoveredParts[n].ToString())!;
+    part["owner"] = winningOwner;
+    part["slot"] = 4 + n;
+    part["custody"] = "inventory";
+}
+await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = terminal, sequence = 3, items = wonItems, results = Array.Empty<Result>() });
+foreach (var item in wonItems)
+{
+    if (item!["owner"]!.GetValue<string>() == winningOwner) item["custody"] = "result";
+    else { item["slot"] = -1; item["owner"] = ""; item["custody"] = "world"; }
+}
+var terminalResult = new
+{
+    operationId = Guid.NewGuid(), raidId = terminal, sequence = 4, items = wonItems,
+    results = new[] { new Result(winnerNumber, "extracted"), new Result(loserNumber, "eliminated") }
+};
+await Post("/raids/snapshot", terminalResult);
+await Post("/raids/snapshot", terminalResult);
+var winningProfile = await Get(winnerNumber);
+var losingProfile = await Get(loserNumber);
+Check(Items(winningProfile).Count(i => Id(i!) == terminal.ToString() && i!["slot"]!.GetValue<int>() >= 100) == 1
+    && Items(losingProfile).All(i => Id(i!) != terminal.ToString()), "extraction gives exactly one prize to the winner's stash");
+Check(winningProfile["lastRaid"]!["stash"]!.AsArray().Count(i => i!.GetValue<int>() == 4) == 1
+    && losingProfile["lastRaid"]!["lost"]!.AsArray().Count == 4, "report records actual stash destination and elimination losses");
+await Post("/raids/close", new { operationId = Guid.NewGuid(), raidId = terminal });
+
+var stashAtExtraction = Items(winningProfile).Where(i => i!["slot"]!.GetValue<int>() >= 100)
+    .ToDictionary(i => i!["slot"]!.GetValue<int>());
+var ingredientSlots = Enumerable.Range(100, 32)
+    .Where(slot => !stashAtExtraction.TryGetValue(slot, out var existing) || existing!["kind"]!.GetValue<int>() == 2)
+    .Take(recoveredParts.Length).ToArray();
+Check(ingredientSlots.Length == recoveredParts.Length, "recipe fixture has the stash slots for both extracted pieces");
+for (int n = 0; n < recoveredParts.Length; n++)
+{
+    var part = recoveredParts[n];
+    var item = Items(winningProfile).Single(i => Id(i!) == part.ToString())!;
+    if (item["slot"]!.GetValue<int>() == ingredientSlots[n]) continue;
+    winningProfile = await Post("/move", new { operationId = Guid.NewGuid(), profile = winnerNumber, revision = Rev(winningProfile), item = part, destination = ingredientSlots[n] });
+}
+var exactCost = recoveredParts.Select(part => part.ToString()).ToArray();
+var craftBefore = Items(winningProfile).Select(i => Id(i!)).ToHashSet();
+var craftRequests = Enumerable.Range(0, 2).Select(_ => new
+{
+    operationId = Guid.NewGuid(), profile = winnerNumber, revision = Rev(winningProfile)
+}).ToArray();
+var craftRace = await Task.WhenAll(craftRequests.Select(request => client.PostAsJsonAsync("/craft/medkit", request)));
+Check(craftRace.Count(r => r.StatusCode == HttpStatusCode.OK) == 1 && craftRace.Count(r => r.StatusCode == HttpStatusCode.Conflict) == 1,
+    "concurrent crafting at one revision spends the ingredients once");
+var acceptedCraft = craftRequests[Array.FindIndex(craftRace, r => r.StatusCode == HttpStatusCode.OK)];
+var craftReceipt = await Post("/craft/medkit", acceptedCraft);
+winningProfile = await Get(winnerNumber);
+var builtKit = Items(winningProfile).Single(i => !craftBefore.Contains(Id(i!)))!;
+Check(builtKit["kind"]!.GetValue<int>() == 1 && builtKit["slot"]!.GetValue<int>() >= 100 &&
+    Items(winningProfile).All(i => !exactCost.Contains(Id(i!))) && Rev(craftReceipt) == Rev(winningProfile),
+    "recipe spends the two extracted pieces and saves one normal medkit");
+var builtId = Id(builtKit);
+var carried = await Post("/move", new { operationId = Guid.NewGuid(), profile = winnerNumber, revision = Rev(winningProfile), item = builtId, destination = 8 });
+var following = Guid.NewGuid();
+await Post("/raids/open", new { operationId = Guid.NewGuid(), raidId = following });
+var carriedEntry = await Post("/raids/enter", new { operationId = Guid.NewGuid(), raidId = following, profile = winnerNumber, revision = Rev(carried) });
+Check(Items(carriedEntry).Count(i => Id(i!) == builtId) == 1, "crafted medkit can be carried in the next raid");
+var returnState = (await client.GetFromJsonAsync<JsonObject>($"/raids/{following}"))!;
+var forged = returnState["items"]!.AsArray().DeepClone().AsArray();
+forged.Add(JsonSerializerNode(new { id = exactCost[0], kind = 2, slot = -1, owner = "", custody = "world" }));
+await Post("/raids/snapshot", new { operationId = Guid.NewGuid(), raidId = following, sequence = 1, items = forged, results = Array.Empty<Result>() }, HttpStatusCode.Conflict);
+Check(true, "consumed craft ingredients cannot return in a future snapshot");
+await Post("/raids/close", new { operationId = Guid.NewGuid(), raidId = following });
+var progressReport = Environment.GetEnvironmentVariable("MARAU6_PROGRESSION_REPORT");
+if (progressReport != null)
+    await File.WriteAllTextAsync(progressReport, JsonSerializer.Serialize(new
+    {
+        craft = acceptedCraft, craftRevision = Rev(craftReceipt), prize = terminal, medkit = builtId, spent = exactCost,
+        winner = winnerNumber, loser = loserNumber, lastRaid = following
+    }));
+
 Console.WriteLine($"ALL {passed} CONTRACT ASSERTIONS PASSED");
 static JsonObject JsonSerializerNode(object value)=>System.Text.Json.JsonSerializer.SerializeToNode(value)!.AsObject();

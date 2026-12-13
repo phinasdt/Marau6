@@ -15,6 +15,7 @@
 #include "Marau6InventoryComponent.h"
 #include "Marau6LootActor.h"
 #include "Marau6ExtractionZone.h"
+#include "Marau6CargoCache.h"
 #include "EngineUtils.h"
 #include "GameFramework/GameStateBase.h"
 #include "Animation/AnimInstance.h"
@@ -418,6 +419,10 @@ void AMarau6Character::ServerFire_Implementation()
     }
     if(!Inventory->SaveEquippedShot()) return;
     LastServerFireTime = Now;
+    for (TActorIterator<AMarau6Bot> It(GetWorld()); It; ++It)
+    {
+        It->HearShot(*this, Start);
+    }
     // The ledger is the sole writer; copy the committed round count, never spend twice.
     const auto* FiredRifle=Inventory->ItemAt(Marau6Slots::Weapon);
     AmmoState.Magazine=FiredRifle->Magazine;AmmoState.Reserve=FiredRifle->Reserve;
@@ -433,7 +438,7 @@ void AMarau6Character::ServerFire_Implementation()
     const bool bHitCharacter = (Target && Target->CanParticipate()) || (Bot && Bot->IsAlive());
     if (bHitCharacter || (bBlockingHit && Cast<AMarau6DestructibleSection>(Hit.GetActor())))
     {
-        FDamageEvent DamageEvent;
+        FPointDamageEvent DamageEvent(PrototypeDamage, Hit, Aim.Vector(), nullptr);
         Hit.GetActor()->TakeDamage(PrototypeDamage, DamageEvent, GetController(), this);
     }
     MulticastShot(bBlockingHit ? Hit.ImpactPoint : End,
@@ -800,17 +805,25 @@ float AMarau6Character::GetExtractionSecondsRemaining() const
     return FMath::Max(0.f, static_cast<float>(RaidStatus.ExtractionEndServerTime - Now));
 }
 
+FString AMarau6Character::GetExtractionCountdownText() const
+{
+    const float Seconds = GetExtractionSecondsRemaining();
+    return RaidStatus.ExtractionSite.IsNone()
+        ? FString::Printf(TEXT("EXTRAINDO %.1fs"), Seconds)
+        : FString::Printf(TEXT("%s | %.1fs"), *RaidStatus.ExtractionSite.ToString(), Seconds);
+}
+
 void AMarau6Character::UpdateExtraction()
 {
     if (!HasAuthority() || !GetWorld() || !CanParticipate()) return;
     AMarau6ExtractionZone* Zone = ExtractionZone.Get();
     if (!GetController()) Zone = nullptr;
-    else if (!IsValid(Zone) || !Zone->ContainsCharacter(this))
+    else if (!IsValid(Zone) || !Zone->IsOpen() || !Zone->ContainsCharacter(this))
     {
         Zone = nullptr;
         for (TActorIterator<AMarau6ExtractionZone> It(GetWorld()); It; ++It)
         {
-            if (It->ContainsCharacter(this)) { Zone = *It; break; }
+            if (It->IsOpen() && It->ContainsCharacter(this)) { Zone = *It; break; }
         }
     }
     if (!Zone)
@@ -819,6 +832,7 @@ void AMarau6Character::UpdateExtraction()
         {
             RaidStatus.State = EMarau6RaidState::Active;
             RaidStatus.ExtractionEndServerTime = 0.0;
+            RaidStatus.ExtractionSite = NAME_None;
             ExtractionZone.Reset();
             ForceNetUpdate();
         }
@@ -829,6 +843,7 @@ void AMarau6Character::UpdateExtraction()
     {
         Healing->Cancel(TEXT("Extracao interrompeu a cura: suprimento preservado.")); ExtractionZone = Zone;
         RaidStatus.State = EMarau6RaidState::Extracting;
+        RaidStatus.ExtractionSite = Zone->GetSiteName();
         RaidStatus.ExtractionEndServerTime = Now + FMath::Clamp(Zone->GetHoldSeconds(),1.f,60.f);
         ForceNetUpdate();
     }
@@ -838,7 +853,7 @@ void AMarau6Character::UpdateExtraction()
 void AMarau6Character::CompleteExtraction()
 {
     if (!HasAuthority() || !CanParticipate() || RaidStatus.State != EMarau6RaidState::Extracting
-        || !ExtractionZone.IsValid() || !ExtractionZone->ContainsCharacter(this)
+        || !ExtractionZone.IsValid() || !ExtractionZone->IsOpen() || !ExtractionZone->ContainsCharacter(this)
         || !GetController() || GetWorld()->GetTimeSeconds() < RaidStatus.ExtractionEndServerTime) return;
     RaidStatus.State = EMarau6RaidState::Extracted;
     if(!Inventory->FinalizeRaid(true)){RaidStatus.State=EMarau6RaidState::Extracting;return;}
@@ -919,8 +934,28 @@ void AMarau6Character::PreviousInventorySlot() { if(bInventoryOpen) SelectedInve
 void AMarau6Character::PickupLoot()
 {
     if(!IsLocallyControlled() || !CanParticipate()) return;
+    if (AMarau6CargoCache::LookedAt(*this))
+    {
+        ServerOpenCargo();
+        return;
+    }
+    if (AMarau6ExtractionZone::LookedAtPanel(*this))
+    {
+        ServerActivateExtraction();
+        return;
+    }
     if(auto* Loot=Inventory->LookedAtLoot()) Inventory->ServerPickup(Loot,Loot->GetItem().Id);
 }
+
+void AMarau6Character::ServerOpenCargo_Implementation()
+{
+    if (auto* Cargo = AMarau6CargoCache::LookedAt(*this)) Cargo->BeginOpening(*this);
+}
+void AMarau6Character::ServerActivateExtraction_Implementation()
+{
+    if (auto* Zone = AMarau6ExtractionZone::LookedAtPanel(*this)) Zone->ActivatePanel(*this);
+}
+
 void AMarau6Character::DropSelectedItem()
 {
     if(IsLocallyControlled() && CanParticipate() && bInventoryOpen)

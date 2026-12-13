@@ -1,6 +1,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "Marau6InventoryTypes.h"
 #include "Engine/Texture2D.h"
 #include "Widgets/SLeafWidget.h"
 #include "Rendering/DrawElements.h"
@@ -35,6 +36,22 @@ private:
         FSlateWindowElementList& Out, int32 Layer, const FWidgetStyle&, bool) const override
     {
         const int32 ItemKind = Kind.Get(-1);
+        if (ItemKind == static_cast<int32>(EMarau6ItemKind::NavigationModule))
+        {
+            const FVector2D Size = Geometry.GetLocalSize();
+            const FVector2D Center = Size * .5;
+            const double Radius = FMath::Min(Size.X, Size.Y) * .34;
+            const FVector2D Vertical(0., Radius);
+            const FVector2D Horizontal(Radius, 0.);
+            const FLinearColor Amber(.94f, .61f, .18f);
+            const TArray<FVector2D> Case = {Center - Vertical, Center + Horizontal,
+                Center + Vertical, Center - Horizontal, Center - Vertical};
+            const TArray<FVector2D> Circuit = {Center - Horizontal * .56, Center - Horizontal * .16,
+                Center - Vertical * .42, Center + Horizontal * .48};
+            FSlateDrawElement::MakeLines(Out, Layer + 1, Geometry.ToPaintGeometry(), Case, ESlateDrawEffect::None, Amber, true, 2.f);
+            FSlateDrawElement::MakeLines(Out, Layer + 1, Geometry.ToPaintGeometry(), Circuit, ESlateDrawEffect::None, Amber, true, 2.f);
+            return Layer + 1;
+        }
         UTexture2D* IconTexture = Texture.Get(nullptr);
         if (ItemKind < 0 || !IconTexture)
         {

@@ -72,29 +72,184 @@ bool AMarau6Bot::Navigate(const FVector& Destination)
     if(!Path || !Path->IsValid() || Path->IsPartial()){AI->StopMovement();return false;}
     return AI->MoveToLocation(Point.Location,65,true,true,false,false,nullptr,false)!=EPathFollowingRequestResult::Failed;
 }
+bool AMarau6Bot::FindCover()
+{
+    auto* AI = Cast<AAIController>(GetController());
+    auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+    if (!AI || !Nav) return false;
+
+    FVector Best = FVector::ZeroVector;
+    double BestCost = TNumericLimits<double>::Max();
+    const FVector ThreatEye = LastSeen + FVector(0, 0, 60);
+    const FVector Origin = GetNavAgentLocation();
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(Marau6BotCover), false, this);
+    if (Target.IsValid()) Query.AddIgnoredActor(Target.Get());
+
+    for (double Radius : {350., 650.})
+    {
+        for (int32 Direction = 0; Direction < 8; ++Direction)
+        {
+            const double Angle = Direction * (PI / 4.);
+            const FVector Candidate = Origin + Radius * FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0);
+            FNavLocation Point;
+            if (!Nav->ProjectPointToNavigation(Candidate, Point, FVector(80, 80, 175))) continue;
+            if (FVector::DistSquared2D(Point.Location, Origin) < FMath::Square(180.)) continue;
+
+            FHitResult Obstacle;
+            if (!GetWorld()->LineTraceSingleByChannel(Obstacle, ThreatEye, Point.Location + FVector(0, 0, 145), ECC_Pawn, Query)
+                || Cast<APawn>(Obstacle.GetActor()))
+            {
+                continue;
+            }
+            auto* Path = UNavigationSystemV1::FindPathToLocationSynchronously(GetWorld(), Origin, Point.Location, this);
+            if (!Path || !Path->IsValid() || Path->IsPartial() || Path->GetPathLength() > 1000.) continue;
+
+            const double Cost = Path->GetPathLength() - .35 * FVector::Dist2D(Point.Location, LastSeen);
+            if (Cost < BestCost)
+            {
+                BestCost = Cost;
+                Best = Point.Location;
+            }
+        }
+    }
+    if (BestCost == TNumericLimits<double>::Max() || !Navigate(Best)) return false;
+
+    CoverPoint = Best;
+    CoverEndsAt = GetWorld()->GetTimeSeconds() + 5.;
+    bHoldingCover = false;
+    State = EMarau6BotState::SeekCover;
+    return true;
+}
+
+void AMarau6Bot::HearShot(const AMarau6Character& Shooter, const FVector& Origin)
+{
+    if (!CanAct() || !Shooter.CanParticipate() || Origin.ContainsNaN()) return;
+
+    const FVector Eye = GetActorLocation() + FVector(0, 0, 64);
+    const double Distance = FVector::DistSquared(Eye, Origin);
+    if (Distance > FMath::Square(2300.)) return;
+
+    FCollisionQueryParams Query(SCENE_QUERY_STAT(Marau6BotHearing), false, this);
+    Query.AddIgnoredActor(&Shooter);
+    if (Distance > FMath::Square(1150.) &&
+        GetWorld()->LineTraceTestByChannel(Eye, Origin, ECC_Pawn, Query))
+    {
+        return;
+    }
+    const double Now = GetWorld()->GetTimeSeconds();
+    if (Now - HeardAt < .45) return;
+
+    LastHeard = Origin;
+    HeardAt = Now;
+    if (State == EMarau6BotState::Patrol) NextPathAt = Now;
+}
+
 void AMarau6Bot::StepAI()
 {
-    auto* AI=Cast<AAIController>(GetController());if(!CanAct()){if(AI){AI->ClearFocus(EAIFocusPriority::Gameplay);AI->StopMovement();}return;}
-    const double Now=GetWorld()->GetTimeSeconds();auto* Current=Target.Get();
-    if(!IsValid(Current) || !Current->CanParticipate()){Target.Reset();Current=nullptr;}
-    if(!Current || !CanSee(Current))
+    auto* AI = Cast<AAIController>(GetController());
+    if (!CanAct())
     {
-        AMarau6Character* Closest=nullptr;double Distance=DBL_MAX;
-        for(TActorIterator<AMarau6Character> It(GetWorld());It;++It)if(CanSee(*It)){const double D=FVector::DistSquared(It->GetActorLocation(),GetActorLocation());if(D<Distance){Distance=D;Closest=*It;}}
-        if(Closest && Closest!=Current){Target=Closest;Current=Closest;ReactAt=Now+1;}
+        if (AI)
+        {
+            AI->ClearFocus(EAIFocusPriority::Gameplay);
+            AI->StopMovement();
+        }
+        return;
     }
-    if(Current && CanSee(Current))
+    const double Now = GetWorld()->GetTimeSeconds();
+    auto* Current = Target.Get();
+    if (!IsValid(Current) || !Current->CanParticipate())
     {
-        State=EMarau6BotState::Combat;LastSeen=Current->GetActorLocation();SeenAt=Now;if(AI)AI->SetFocus(Current);
-        const FVector Direction=(LastSeen-GetActorLocation()).GetSafeNormal2D();if(!Direction.IsNearlyZero())SetActorRotation(Direction.Rotation());
-        if(FVector::DistSquared2D(LastSeen,GetActorLocation())>FMath::Square(800.f)){if(Now>=NextPathAt){Navigate(LastSeen);NextPathAt=Now+1;}}else if(AI)AI->StopMovement();
-        if(Now>=ReactAt && Now-LastShot>=.8)FireAt(Current);
+        Target.Reset();
+        Current = nullptr;
     }
-    else
+    if (!Current || !CanSee(Current))
     {
-        if(AI)AI->ClearFocus(EAIFocusPriority::Gameplay);
-        if(Current && Now-SeenAt<5){State=EMarau6BotState::Investigate;if(Now>=NextPathAt){Navigate(LastSeen);NextPathAt=Now+1;}}
-        else{Target.Reset();State=EMarau6BotState::Patrol;if(Now>=NextPathAt){auto* Nav=FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());FNavLocation Point;if(Nav && AI && AI->GetMoveStatus()!=EPathFollowingStatus::Moving && Nav->GetRandomReachablePointInRadius(Home,600,Point))Navigate(Point.Location);NextPathAt=Now+2;}}
+        AMarau6Character* Closest = nullptr;
+        double Distance = TNumericLimits<double>::Max();
+        for (TActorIterator<AMarau6Character> It(GetWorld()); It; ++It)
+        {
+            if (!CanSee(*It)) continue;
+            const double Candidate = FVector::DistSquared(It->GetActorLocation(), GetActorLocation());
+            if (Candidate < Distance)
+            {
+                Distance = Candidate;
+                Closest = *It;
+            }
+        }
+        if (Closest && Closest != Current)
+        {
+            Target = Closest;
+            Current = Closest;
+            ReactAt = Now + 1.;
+        }
+    }
+    if (Current && CanSee(Current))
+    {
+        if (State != EMarau6BotState::Combat) NextPathAt = Now;
+        State = EMarau6BotState::Combat;
+        LastSeen = Current->GetActorLocation();
+        SeenAt = Now;
+        if (AI) AI->SetFocus(Current);
+        const FVector Direction = (LastSeen - GetActorLocation()).GetSafeNormal2D();
+        if (!Direction.IsNearlyZero()) SetActorRotation(Direction.Rotation());
+
+        if (FVector::DistSquared2D(LastSeen, GetActorLocation()) > FMath::Square(800.))
+        {
+            if (Now >= NextPathAt)
+            {
+                Navigate(LastSeen);
+                NextPathAt = Now + 1.;
+            }
+        }
+        else if (AI)
+        {
+            AI->StopMovement();
+        }
+        if (Now >= ReactAt && Now - LastShot >= .8) FireAt(Current);
+        return;
+    }
+
+    if (AI) AI->ClearFocus(EAIFocusPriority::Gameplay);
+    if (Current && State == EMarau6BotState::Combat && FindCover()) return;
+    if (State == EMarau6BotState::SeekCover && Now < CoverEndsAt)
+    {
+        if (AI && AI->GetMoveStatus() != EPathFollowingStatus::Moving && !bHoldingCover)
+        {
+            bHoldingCover = true;
+            const bool bReachedCover = FVector::DistSquared2D(GetActorLocation(), CoverPoint) <= FMath::Square(120.);
+            CoverEndsAt = FMath::Min(CoverEndsAt, Now + (bReachedCover ? 1.3 : .2));
+        }
+        return;
+    }
+
+    const bool bInvestigateSight = Current && Now - SeenAt < 5.;
+    const bool bInvestigateNoise = Now - HeardAt < 5.;
+    if (bInvestigateSight || bInvestigateNoise)
+    {
+        if (State != EMarau6BotState::Investigate) NextPathAt = Now;
+        State = EMarau6BotState::Investigate;
+        if (Now >= NextPathAt)
+        {
+            Navigate(bInvestigateSight ? LastSeen : LastHeard);
+            NextPathAt = Now + 1.;
+        }
+        return;
+    }
+
+    Target.Reset();
+    if (State != EMarau6BotState::Patrol && AI)
+    {
+        AI->StopMovement();
+        NextPathAt = Now;
+    }
+    State = EMarau6BotState::Patrol;
+    if (Now >= NextPathAt && AI && AI->GetMoveStatus() != EPathFollowingStatus::Moving)
+    {
+        auto* Nav = FNavigationSystem::GetCurrent<UNavigationSystemV1>(GetWorld());
+        FNavLocation Point;
+        if (Nav && Nav->GetRandomReachablePointInRadius(Home, 600., Point)) Navigate(Point.Location);
+        NextPathAt = Now + 2.;
     }
 }
 void AMarau6Bot::FireAt(AMarau6Character* Player)
@@ -104,7 +259,11 @@ void AMarau6Bot::FireAt(AMarau6Character* Player)
     const FVector End=Start+FMath::VRandCone(Aim,FMath::DegreesToRadians(3.f))*2000;FHitResult Hit;FCollisionQueryParams Q(SCENE_QUERY_STAT(Marau6BotShot),false,this);
     const bool bHit=GetWorld()->LineTraceSingleByChannel(Hit,Start,End,ECC_Pawn,Q);LastShot=Now;++ShotCount;
     auto* Victim=bHit?Cast<AMarau6Character>(Hit.GetActor()):nullptr;const bool bCharacter=Victim && Victim->CanParticipate();
-    if(bCharacter || (bHit && Cast<AMarau6DestructibleSection>(Hit.GetActor()))){FDamageEvent E;Hit.GetActor()->TakeDamage(10,E,GetController(),this);}
+    if(bCharacter || (bHit && Cast<AMarau6DestructibleSection>(Hit.GetActor())))
+    {
+        FPointDamageEvent DamageEvent(10.f,Hit,(End-Start).GetSafeNormal(),nullptr);
+        Hit.GetActor()->TakeDamage(10.f,DamageEvent,GetController(),this);
+    }
     PresentShot(bHit?Hit.ImpactPoint:End,bHit?Hit.ImpactNormal:FVector::ZeroVector,bHit,bCharacter);ForceNetUpdate();
 }
 float AMarau6Bot::TakeDamage(float Damage,const FDamageEvent& Event,AController* DamageInstigator,AActor* Causer)

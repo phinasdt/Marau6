@@ -11,7 +11,7 @@ class UMarau6Destruction : public UTickableWorldSubsystem
 public:
     virtual void OnWorldBeginPlay(UWorld& World) override;
     void ResetForRound(const FString& Round);
-    int32 GetSectionCount() const;
+    int32 GetWallCount() const;
     bool IsReadyForRound() const{return bNavigationReady;}
     virtual void Tick(float Delta) override;
     virtual TStatId GetStatId() const override {RETURN_QUICK_DECLARE_CYCLE_STAT(UMarau6Destruction,STATGROUP_Tickables);}
@@ -20,6 +20,7 @@ private:
     FString CurrentRound;
     UPROPERTY() bool bNavigationReady=false;
     uint64 ResetFrame=0;
-    TArray<TWeakObjectPtr<AMarau6DestructibleSection>> Sections;
+    bool bReportedInvalidArena = false;
+    TArray<TWeakObjectPtr<AMarau6DestructibleSection>> Walls;
     virtual bool DoesSupportWorldType(EWorldType::Type T) const override{return T==EWorldType::Game || T==EWorldType::PIE;}
 };

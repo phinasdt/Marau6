@@ -1,6 +1,10 @@
 #include "Marau6HUDWidget.h"
 #include "Marau6PlayerController.h"
 #include "Marau6Character.h"
+#include "Marau6CargoCache.h"
+#include "Marau6Arena.h"
+#include "Marau6ExtractionZone.h"
+#include "EngineUtils.h"
 #include "Marau6HealingComponent.h"
 #include "Marau6InventoryComponent.h"
 #include "Marau6LootActor.h"
@@ -126,12 +130,40 @@ TSharedRef<SWidget> UMarau6HUDWidget::RebuildWidget()
     // Extraction countdown, only while inside the zone.
     auto Extracting=[Char]{const auto* C=Char();return C && C->GetRaidState()==EMarau6RaidState::Extracting;};
     auto Extraction=SNew(SBox).Visibility_Lambda(Shown(Extracting))[SNew(SBorder).BorderImage(Marau6UI::Panel()).Padding(FMargin(14,7))
-        [Live([Char,Extracting]{return Extracting()?FString::Printf(TEXT("EXTRAINDO %.1fs"),Char()->GetExtractionSecondsRemaining()):FString();},Marau6UI::Font(TEXT("BoldCondensed"),15,40),Fixed(Marau6UI::Ready()))]];
+        [Live([Char,Extracting]{return Extracting()?Char()->GetExtractionCountdownText():FString();},Marau6UI::Font(TEXT("BoldCondensed"),15,40),Fixed(Marau6UI::Ready()))]];
 
-    // Loot under the crosshair.
+    auto InTerminal = [Char]
+    {
+        const auto* C = Char();
+        return C && C->CanParticipate() && Marau6Arena::IsTerminal(C->GetWorld());
+    };
+    auto FieldGuide = SNew(SBox).Visibility_Lambda(Shown(InTerminal))
+        [SNew(SBorder).BorderImage(Marau6UI::Panel()).Padding(FMargin(12, 8))
+        [Live([Char, InTerminal]
+        {
+            if (!InTerminal()) return FString();
+            FString Routes[2];
+            for (TActorIterator<AMarau6ExtractionZone> It(Char()->GetWorld()); It; ++It)
+                if (It->IsTerminalExit()) Routes[It->RequiresPanel() ? 1 : 0] = It->GetRouteStatus();
+
+            FString Guide;
+            for (TActorIterator<AMarau6CargoCache> It(Char()->GetWorld()); It; ++It)
+            {
+                if (It->GetLayout() == INDEX_NONE) continue;
+                Guide = It->IsOpened() ? TEXT("CARGA RECOLHIDA\n")
+                    : FString::Printf(TEXT("CARGA  ·  %s\n"), Marau6Arena::Layout(It->GetLayout()).Name);
+                break;
+            }
+            return Guide + Routes[0] + TEXT("\n") + Routes[1];
+        }, Marau6UI::Font(TEXT("Medium"), 11), Fixed(Marau6UI::Text()))]];
+
+    // Loot and interactions under the crosshair.
     auto LootPrompt=[Char]()->FString
     {
         const auto* C=Char();if(!C || !C->CanParticipate())return FString();
+        if (const auto* Cargo = AMarau6CargoCache::LookedAt(*C)) return Cargo->Prompt(*C);
+        if (const auto* Exit = AMarau6ExtractionZone::LookedAtPanel(*C))
+            return Exit->IsOpen() ? TEXT("ABRIGO ATIVADO") : TEXT("ACIONAR EXTRAÇÃO DO ABRIGO");
         const auto* Loot=C->GetInventory()->LookedAtLoot();if(!Loot)return FString();
         bool bSpace=Loot->GetItem().IsRifle() && !C->HasEquippedRifle();
         for(int32 Index=0;Index<Marau6Slots::BackpackCount;++Index)if(!C->GetInventory()->ItemAt(Index))bSpace=true;
@@ -139,7 +171,15 @@ TSharedRef<SWidget> UMarau6HUDWidget::RebuildWidget()
     };
     auto Prompt=SNew(SBox).Visibility_Lambda([LootPrompt]{return LootPrompt().IsEmpty()?EVisibility::Collapsed:EVisibility::HitTestInvisible;})
         [SNew(SBorder).BorderImage(Marau6UI::Panel()).Padding(FMargin(8,6,12,6))[SNew(SHorizontalBox)
-            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)[Cap(TEXT("E"),30)]
+            +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center)
+            [SNew(SBox).Visibility_Lambda([Char]
+                {
+                    const auto* C = Char();
+                    const auto* Cargo = C ? AMarau6CargoCache::LookedAt(*C) : nullptr;
+                    const auto* Exit = C ? AMarau6ExtractionZone::LookedAtPanel(*C) : nullptr;
+                    return (Cargo && (Cargo->IsOpened() || Cargo->GetOpener())) || (Exit && Exit->IsOpen())
+                        ? EVisibility::Collapsed : EVisibility::HitTestInvisible;
+                })[Cap(TEXT("E"),30)]]
             +SHorizontalBox::Slot().AutoWidth().VAlign(VAlign_Center).Padding(10,0,0,0)[Live(LootPrompt,Marau6UI::Font(TEXT("Regular"),10.5f,40),Fixed(Marau6UI::Text()))]]];
 
     // Result once the player can no longer act in this raid.
@@ -159,6 +199,7 @@ TSharedRef<SWidget> UMarau6HUDWidget::RebuildWidget()
             +SVerticalBox::Slot().AutoHeight().HAlign(HAlign_Center).Padding(0,6,0,0)[Live(Outcome,Marau6UI::Mono(7.5f),Fixed(Marau6UI::Muted()))]]];
 
     auto Screen=SNew(SOverlay)
+        +SOverlay::Slot().HAlign(HAlign_Left).VAlign(VAlign_Top).Padding(28,28,0,0)[FieldGuide]
         +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Top).Padding(0,28,0,0)[Extraction]
         +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0,180,0,0)[Prompt]
         +SOverlay::Slot().HAlign(HAlign_Center).VAlign(VAlign_Center).Padding(0,0,0,220)[Result]

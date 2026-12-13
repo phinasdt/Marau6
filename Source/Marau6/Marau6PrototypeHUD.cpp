@@ -113,7 +113,7 @@ void AMarau6PrototypeHUD::DrawHUD()
     }
     if (Raid == EMarau6RaidState::Extracting)
     {
-        const FString T = FString::Printf(TEXT("EXTRAINDO %.1fs"), Character->GetExtractionSecondsRemaining());
+        const FString T = Character->GetExtractionCountdownText();
         float W = 0.f, H = 0.f;GetTextSize(T, W, H, Medium, 1.f);
         DrawText(T, FLinearColor::Green, Canvas->ClipX * .5f - W * .5f, 28.f, Medium, 1.f);
     }

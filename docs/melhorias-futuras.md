@@ -41,3 +41,10 @@ Novas entradas devem ter identificador, origem (usuário ou assistente), tipo, d
 - **Estado:** sugerido para o futuro; fora do bloco atual.
 - **Descrição:** paredes ou materiais que só podem ser destruídos por determinados danos ou equipamentos.
 - **Decisão pendente:** definir materiais, danos aceitos e comunicação visual. As seções do primeiro bloco aceitarão qualquer dano válido aplicado pelo servidor.
+
+## FUT-005 — Seleção de kit durante reserva pendente
+
+- **Origem:** observação de revisão durante a correção de rodada solo em 10/11/2026.
+- **Tipo:** inconsistência visual corrigida.
+- **Descrição:** durante a reserva de entrada, a indicação de kit podia mudar depois de o servidor ter recebido o kit escolhido.
+- **Correção:** o servidor bloqueia a troca de kit para quem tem entrada pendente. O outro jogador pode atualizar seu kit normalmente. Os testes locais cobrem reserva pendente e reconexão.

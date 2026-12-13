@@ -20,7 +20,7 @@ Protótipo inicial de extraction shooter, em desenvolvimento. Repositório priva
 
 ## Teste manual
 
-No mapa `Content/FirstPerson/Lvl_FirstPerson.umap`, configure Play:
+No [Terminal](docs/arena-terminal.md), mapa padrão em `Content/Marau6/Arena/Lvl_Terminal.umap`, configure Play:
 - Number of Players: 2.
 - Net Mode: Play As Client.
 - New Editor Window (PIE).
@@ -43,7 +43,7 @@ O botão esquerdo dispara um tiro instantâneo de teste:
 - Area verde: permaneça 5 segundos para extrair; sair cancela. Extraido nao participa mais do combate e o outro jogador continua. Veja docs/partida-extracao.md.
 - Após ambos terminarem, use N na base para uma nova rodada. Há uma entrada por perfil por rodada; reiniciar Play abandona participações abertas e mantém dados persistidos. O rifle provisório do template aparece nas mãos nas duas perspectivas; veja docs/arma-visual.md.
 
-O servidor dedicado nesta etapa é executado pelo editor. Ainda não há executável dedicado empacotado.
+Também é possível abrir a arena com os executáveis Windows locais. Veja o [teste com servidor dedicado](docs/servidor-dedicado.md#testar-sem-usar-sua-stash-principal).
 
 ## Validação
 
